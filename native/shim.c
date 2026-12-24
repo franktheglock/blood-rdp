@@ -614,7 +614,9 @@ int64_t np_enc_frame(uint64_t h, const uint8_t *nv12, size_t n, int32_t idr, uin
     }
     f->pts = e->pts++;
     f->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+#ifdef AV_FRAME_FLAG_KEY // FFmpeg 6.1 and later
     if (idr) f->flags |= AV_FRAME_FLAG_KEY; else f->flags &= ~AV_FRAME_FLAG_KEY;
+#endif
     if (avcodec_send_frame(e->c, f) < 0) return -EIO;
     size_t at = 0;
     for (;;) {
