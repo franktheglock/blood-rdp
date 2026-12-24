@@ -1,0 +1,88 @@
+#!/bin/bash
+# Proxmox VE integration for vmrdpd: a hookscript and its setup command in one file.
+#
+#   vmrdpd-pve enable VMID [PORT]   give a VM an RDP endpoint (default port 33000 + VMID)
+#   vmrdpd-pve disable VMID         take it away again
+#   vmrdpd-pve VMID PHASE           called by Proxmox when the VM starts and stops
+#
+# Install as /var/lib/vz/snippets/vmrdpd-pve (executable), with "snippets" enabled on "local".
+set -euo pipefail
+umask 077
+
+ETC=${VMRDPD_ETC:-/etc/vmrdpd}
+RUN=${VMRDPD_RUN:-/run/systemd/system}
+QEMU_RUN=${VMRDPD_QEMU_RUN:-/var/run/qemu-server}
+HOOK=local:snippets/vmrdpd-pve
+DEVICES="-audiodev dbus,id=vmrdpd -display dbus,p2p=yes,audiodev=vmrdpd"
+DEVICES+=" -device ich9-intel-hda,id=vmrdpd-hda -device hda-output,audiodev=vmrdpd"
+DEVICES+=" -chardev qemu-vdagent,id=vmrdpd-clip,name=vdagent,clipboard=on"
+DEVICES+=" -device virtio-serial,id=vmrdpd-serial"
+DEVICES+=" -device virtserialport,bus=vmrdpd-serial.0,chardev=vmrdpd-clip,name=com.redhat.spice.0"
+
+die() { echo "vmrdpd: $*" >&2; exit 1; }
+check_id() { [[ $1 =~ ^[1-9][0-9]{2,8}$ ]] || die "not a VM number: $1"; }
+config() { qm config "$1" | sed -n "s/^$2: //p"; }
+
+enable() {
+    local id=$1 port=${2:-$((33000 + $1))} args hook
+    [[ $port =~ ^[0-9]+$ ]] && ((port > 0 && port < 65536)) || die "pick a port below 65536: vmrdpd-pve enable $id PORT"
+    kvm -display help | grep -w dbus >/dev/null || die "this QEMU was built without the D-Bus display"
+    hook=$(config "$id" hookscript)
+    [[ -z $hook || $hook == "$HOOK" ]] || die "VM $id already has a hookscript ($hook)"
+    args=$(config "$id" args)
+    [[ $args == *"dbus,id=vmrdpd "* ]] || qm set "$id" --args "${args:+$args }$DEVICES"
+    qm set "$id" --hookscript "$HOOK"
+    mkdir -p "$ETC"
+    [[ -s $ETC/$id.password ]] || head -c 18 /dev/urandom | base64 > "$ETC/$id.password"
+    echo "$port" > "$ETC/$id.port"
+    [[ -e $ETC/$id.env ]] || cat > "$ETC/$id.env" <<EOF
+VMRDPD_ARGS=--qmp $QEMU_RUN/$id.qmp --agent $QEMU_RUN/$id.qga --user admin --name VM$id
+EOF
+    echo "VM $id: RDP on port $port, user admin, password in $ETC/$id.password."
+    echo "Stop and start the VM once to add the display."
+}
+
+disable() {
+    local id=$1 args
+    stop "$id"
+    args=$(config "$id" args)
+    args=${args/"$DEVICES"/}
+    args=${args%% }
+    if [[ -n $args ]]; then qm set "$id" --args "$args"; else qm set "$id" --delete args; fi
+    if [[ $(config "$id" hookscript) == "$HOOK" ]]; then qm set "$id" --delete hookscript; fi
+    rm -f "${ETC:?}/${id:?}.password" "${ETC:?}/${id:?}.port" "${ETC:?}/${id:?}.env"
+}
+
+start() {
+    local id=$1
+    [[ -s $ETC/$id.port ]] || return 0
+    # The drop-in lives in /run, so nothing outlasts a reboot.
+    mkdir -p "$RUN/vmrdpd@$id.socket.d"
+    printf '[Socket]\nListenStream=%s\n' "$(< "$ETC/$id.port")" > "$RUN/vmrdpd@$id.socket.d/port.conf"
+    chmod -R a+rX "$RUN/vmrdpd@$id.socket.d"
+    systemctl daemon-reload
+    systemctl restart "vmrdpd@$id.socket"
+}
+
+stop() {
+    local id=$1
+    systemctl stop "vmrdpd@$id.socket" "vmrdpd@$id.service" || true
+    if [[ -d $RUN/vmrdpd@$id.socket.d ]]; then
+        rm -f "${RUN:?}/vmrdpd@${id:?}.socket.d/port.conf"
+        rmdir "$RUN/vmrdpd@$id.socket.d" || true
+    fi
+    systemctl daemon-reload
+}
+
+case ${1:-} in
+enable) check_id "${2:-}"; enable "$2" "${3:-}" ;;
+disable) check_id "${2:-}"; disable "$2" ;;
+[1-9]*)
+    check_id "$1"
+    # A broken RDP endpoint must never keep a VM from starting or stopping.
+    case ${2:-} in
+    post-start) start "$1" || echo "vmrdpd: RDP endpoint for VM $1 did not start" >&2 ;;
+    post-stop) stop "$1" || true ;;
+    esac ;;
+*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

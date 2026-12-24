@@ -1,0 +1,13 @@
+# RDP endpoint for one virtual machine. The port comes from a drop-in:
+#   /etc/systemd/system/vmrdpd@NAME.socket.d/port.conf
+#     [Socket]
+#     ListenStream=3390
+[Unit]
+Description=RDP port for the console of virtual machine %i
+
+[Socket]
+NoDelay=true
+Backlog=16
+
+[Install]
+WantedBy=sockets.target

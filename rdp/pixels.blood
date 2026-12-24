@@ -1,0 +1,308 @@
+/// The framebuffer, damage tracking and the colour conversion the H.264 path needs.
+namespace rdp
+
+pub const TILE: u64 = 64
+
+/// Pixel bounds; `x1` and `y1` are exclusive.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+pub fn Rect.area(r: Rect) -> u64 { (r.x1 - r.x0) * (r.y1 - r.y0) }
+
+/// A BGRX picture whose rows and height are padded to 16 pixels, so kernels never see a tail.
+pub struct Frame {
+    pub w: u64
+    pub h: u64
+    /// Padded width and height.
+    pub pw: u64
+    pub ph: u64
+    pub px: Vec<u8>
+    /// One flag per 64x64 tile: changed since it was last sent.
+    pub dirty: Vec<bool>
+    pub cols: u64
+    pub rows: u64
+}
+pub fn Frame.new(w: u64, h: u64) -> Frame {
+    let pw = (w + 15) / 16 * 16
+    let ph = (h + 15) / 16 * 16
+    let cols = (w + TILE - 1) / TILE
+    let rows = (h + TILE - 1) / TILE
+    Frame { w, h, pw, ph, px: Vec.zeroed_u8(pw * ph * 4), dirty: Vec.filled(cols * rows, true), cols, rows }
+}
+pub fn Frame.stride(f: Frame) -> u64 { f.pw * 4 }
+pub fn Frame.tile(f: Frame, i: u64) -> Rect {
+    let x0 = (i % f.cols) * TILE
+    let y0 = (i / f.cols) * TILE
+    Rect { x0, y0, x1: std.num.min(x0 + TILE, f.w), y1: std.num.min(y0 + TILE, f.h) }
+}
+pub fn Frame.damage_all(mut f: Frame) {
+    for i in 0..f.dirty.len() { f.dirty[i] = true }
+}
+
+/// Copies `n` bytes and reports whether any differed. The unused X byte is ignored by forcing
+/// it to 255 on the way in.
+@inline
+fn store_diff(src: [u8], at: u64, mut dst: [u8], to: u64, n: u64) -> bool {
+    let changed = false
+    let i: u64 = 0
+    let opaque = std.simd.u32x8.splat(0xff000000)
+    let diff = std.simd.u32x8.splat(0)
+    while i + 32 <= n {
+        let a = std.simd.u32x8.load(src, at + i) | opaque
+        let b = std.simd.u32x8.load(dst, to + i)
+        diff = diff | (a ^ b)
+        a.store(mut dst, to + i)
+        i += 32
+    }
+    if (diff != std.simd.u32x8.splat(0)).any() { changed = true }
+    while i + 4 <= n {
+        let v = std.bytes.load_u32_le(src, at + i) | 0xff000000
+        if v != std.bytes.load_u32_le(dst, to + i) {
+            changed = true
+            std.bytes.store_u32_le_slice(mut dst, to + i, v)
+        }
+        i += 4
+    }
+    changed
+}
+
+/// Copies BGRX pixels into rectangle `r`, marking only the tiles whose contents really changed.
+/// `src` holds the rectangle's rows, `stride` bytes apart. True when anything changed.
+pub fn Frame.write(mut f: Frame, r: Rect, src: [u8], stride: u64) -> bool {
+    let any = false
+    let fs = f.stride()
+    for y in r.y0..r.y1 {
+        let from = (y - r.y0) * stride
+        let x = r.x0
+        while x < r.x1 {
+            let next = std.num.min((x / TILE + 1) * TILE, r.x1)
+            if store_diff(src, from + (x - r.x0) * 4, mut f.px.view_of_mut(), y * fs + x * 4, (next - x) * 4) {
+                f.dirty[(y / TILE) * f.cols + x / TILE] = true
+                any = true
+            }
+            x = next
+        }
+    }
+    if any { f.pad(r) }
+    any
+}
+/// Repeats the last column and row into the padding, which keeps encoder ringing off the edge.
+priv fn Frame.pad(mut f: Frame, r: Rect) {
+    let fs = f.stride()
+    if f.pw > f.w && r.x1 == f.w {
+        for y in r.y0..r.y1 {
+            let v = std.bytes.load_u32_le(f.px, y * fs + (f.w - 1) * 4)
+            for x in f.w..f.pw { f.px.put_u32_le(y * fs + x * 4, v) }
+        }
+    }
+    if f.ph > f.h && r.y1 == f.h {
+        for y in f.h..f.ph { std.slice.copy_within(mut f.px.view_of_mut(), y * fs, (f.h - 1) * fs, fs) }
+    }
+}
+
+/// Dirty tiles merged into horizontal runs, then vertically where runs line up.
+pub fn Frame.dirty_rects(f: Frame) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for ty in 0..f.rows {
+        let start = out.len()
+        let tx: u64 = 0
+        while tx < f.cols {
+            if !f.dirty[ty * f.cols + tx] {
+                tx += 1
+                continue
+            }
+            let from = tx
+            while tx < f.cols && f.dirty[ty * f.cols + tx] { tx += 1 }
+            let r = Rect { x0: from * TILE, y0: ty * TILE, x1: std.num.min(tx * TILE, f.w), y1: std.num.min((ty + 1) * TILE, f.h) }
+            let merged = false
+            for i in 0..start {
+                if out[i].x0 == r.x0 && out[i].x1 == r.x1 && out[i].y1 == r.y0 {
+                    out[i].y1 = r.y1
+                    merged = true
+                    break
+                }
+            }
+            if !merged { out.push(r) }
+        }
+    }
+    out
+}
+
+// Full-range BT.709 (MS-RDPEGFX 3.3.8.3.1) in 1/128 units, as B, G, R, X byte multipliers.
+const KY: [i8; 16] = [9, 92, 27, 0, 9, 92, 27, 0, 9, 92, 27, 0, 9, 92, 27, 0]
+const KU: [i8; 16] = [64, -49, -15, 0, 64, -49, -15, 0, 64, -49, -15, 0, 64, -49, -15, 0]
+const KV: [i8; 16] = [-6, -58, 64, 0, -6, -58, 64, 0, -6, -58, 64, 0, -6, -58, 64, 0]
+const LOW4: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+const UV4: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15]
+
+@inline(always)
+fn as_u8(v: simd<i32, 4>) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.u8x16.from_array(t)
+}
+@inline(always)
+@overflow(wrap)
+fn luma16(px: [u8], at: u64, mut out: [u8], to: u64) {
+    let k = std.simd.i8x16.from_array(KY)
+    let half = std.simd.i32x4.splat(64)
+    let seven = std.simd.i32x4.splat(7)
+    let a = std.simd.u8x16.usdot(half, std.simd.u8x16.load(px, at), k) >> seven
+    let b = std.simd.u8x16.usdot(half, std.simd.u8x16.load(px, at + 16), k) >> seven
+    let c = std.simd.u8x16.usdot(half, std.simd.u8x16.load(px, at + 32), k) >> seven
+    let d = std.simd.u8x16.usdot(half, std.simd.u8x16.load(px, at + 48), k) >> seven
+    // Each lane is 0..=255, so four lanes interleave into one register and a shuffle orders them.
+    let m = a | (b << std.simd.i32x4.splat(8)) | (c << std.simd.i32x4.splat(16)) | (d << std.simd.i32x4.splat(24))
+    as_u8(m).swizzle(std.simd.u8x16.from_array(LOW4)).store(mut out, to)
+}
+/// Four pixels of two rows, summed into two chroma samples per axis pair.
+@inline(always)
+@overflow(wrap)
+fn chroma4(px: [u8], at: u64, stride: u64, k: simd<i8, 16>) -> simd<i32, 4> {
+    let z = std.simd.i32x4.splat(0)
+    std.simd.u8x16.usdot(std.simd.u8x16.usdot(z, std.simd.u8x16.load(px, at), k), std.simd.u8x16.load(px, at + stride), k)
+}
+
+/// Converts `r`, whose bounds are multiples of 16, to NV12 inside a `pw` x `ph` picture.
+@overflow(wrap)
+pub fn Frame.to_nv12(f: Frame, r: Rect, mut out: [u8]) {
+    let stride = f.stride()
+    let base = f.pw * f.ph
+    let ku = std.simd.i8x16.from_array(KU)
+    let kv = std.simd.i8x16.from_array(KV)
+    let px: [u8] = f.px
+    let y = r.y0
+    while y < r.y1 {
+        let x = r.x0
+        while x < r.x1 {
+            let at = y * stride + x * 4
+            luma16(px, at, mut out, y * f.pw + x)
+            luma16(px, at + stride, mut out, (y + 1) * f.pw + x)
+            // Horizontal pairs: add odd lanes onto even ones, then average four pixels.
+            let uv: [i32; 16] = [0; 16]
+            let i: u64 = 0
+            while i < 4 {
+                let u = chroma4(px, at + i * 16, stride, ku).to_array()
+                let v = chroma4(px, at + i * 16, stride, kv).to_array()
+                uv[i * 4] = ((u[0] + u[1] + 256) >> 9) + 128
+                uv[i * 4 + 1] = ((v[0] + v[1] + 256) >> 9) + 128
+                uv[i * 4 + 2] = ((u[2] + u[3] + 256) >> 9) + 128
+                uv[i * 4 + 3] = ((v[2] + v[3] + 256) >> 9) + 128
+                i += 1
+            }
+            let c = base + (y / 2) * f.pw + x
+            let j: u64 = 0
+            while j < 16 {
+                let q = uv[j]
+                out[c + j] = if q < 0 { 0 } else if q > 255 { 255 } else { q.to_u8() }
+                j += 1
+            }
+            x += 16
+        }
+        y += 2
+    }
+}
+
+/// Converts tightly packed I420 (the decoder's output) back to BGRX in `r` of a `f`-shaped frame.
+@overflow(wrap)
+pub fn Frame.from_i420(mut f: Frame, r: Rect, yuv: [u8], w: u64, h: u64) {
+    let fs = f.stride()
+    let cw = (w + 1) / 2
+    let ub = w * h
+    let vb = ub + cw * ((h + 1) / 2)
+    for y in r.y0..std.num.min(r.y1, h) {
+        for x in r.x0..std.num.min(r.x1, w) {
+            let l = yuv[y * w + x].to_i32() << 8
+            let u = yuv[ub + (y / 2) * cw + x / 2].to_i32() - 128
+            let v = yuv[vb + (y / 2) * cw + x / 2].to_i32() - 128
+            let at = y * fs + x * 4
+            f.px[at] = clamp8((l + 475 * u + 128) >> 8)
+            f.px[at + 1] = clamp8((l - 48 * u - 120 * v + 128) >> 8)
+            f.px[at + 2] = clamp8((l + 403 * v + 128) >> 8)
+            f.px[at + 3] = 255
+        }
+    }
+}
+@inline
+fn clamp8(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+/// If every pixel of `r` is the same, that BGRX value.
+pub fn Frame.solid(f: Frame, r: Rect) -> Option<u32> {
+    let fs = f.stride()
+    let first = std.bytes.load_u32_le(f.px, r.y0 * fs + r.x0 * 4)
+    let want = std.simd.u32x8.splat(first)
+    for y in r.y0..r.y1 {
+        let at = y * fs + r.x0 * 4
+        let end = y * fs + r.x1 * 4
+        while at + 32 <= end {
+            if (std.simd.u32x8.load(f.px, at) != want).any() { return .None }
+            at += 32
+        }
+        while at < end {
+            if std.bytes.load_u32_le(f.px, at) != first { return .None }
+            at += 4
+        }
+    }
+    .Some(first)
+}
+
+fn ramp(w: u64, h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            v.push((x * 255 / w).to_u8())
+            v.push((y * 255 / h).to_u8())
+            v.push(((x + y) % 256).to_u8())
+            v.push(0)
+        }
+    }
+    v
+}
+test "writes mark only tiles that changed" {
+    let f = Frame.new(200, 130)
+    let src = ramp(200, 130)
+    let all = Rect { x0: 0, y0: 0, x1: 200, y1: 130 }
+    assert f.write(all, src, 800)
+    for i in 0..f.dirty.len() { f.dirty[i] = false }
+    assert !f.write(all, src, 800)
+    src[(70 * 200 + 130) * 4] = 9
+    assert f.write(all, src, 800)
+    assert f.dirty_rects() == [Rect { x0: 128, y0: 64, x1: 192, y1: 128 }]
+}
+test "NV12 conversion matches the scalar formula" {
+    let f = Frame.new(64, 32)
+    f.write(Rect { x0: 0, y0: 0, x1: 64, y1: 32 }, ramp(64, 32), 256)
+    let out: Vec<u8> = Vec.zeroed_u8(64 * 32 * 3 / 2)
+    f.to_nv12(Rect { x0: 0, y0: 0, x1: 64, y1: 32 }, mut out.view_of_mut())
+    let bad: u64 = 0
+    for y in 0..32u64 {
+        for x in 0..64u64 {
+            let p = (y * 64 + x) * 4
+            let want = (f.px[p].to_u32() * 9 + f.px[p + 1].to_u32() * 92 + f.px[p + 2].to_u32() * 27 + 64) >> 7
+            if out[y * 64 + x].to_u32() != want { bad += 1 }
+        }
+    }
+    assert bad == 0
+    // Grey has no chroma.
+    f.write(Rect { x0: 0, y0: 0, x1: 64, y1: 32 }, Vec.filled<u8>(64 * 32 * 4, 77), 256)
+    f.to_nv12(Rect { x0: 0, y0: 0, x1: 64, y1: 32 }, mut out.view_of_mut())
+    assert out[0] == 77 && out[64 * 32] == 128 && out[64 * 32 + 1] == 128
+}
+pub fn bench_nv12_1080p(mut b: std.perf.Bencher) -> u64 {
+    let f = Frame.new(1920, 1080)
+    let out: Vec<u8> = Vec.zeroed_u8(1920 * 1088 * 3 / 2)
+    let acc: u64 = 0
+    while b.step() {
+        f.to_nv12(Rect { x0: 0, y0: 0, x1: 1920, y1: 1088 }, mut out.view_of_mut())
+        acc += out[1000].to_u64()
+    }
+    acc
+}
+pub fn bench_diff_1080p(mut b: std.perf.Bencher) -> u64 {
+    let f = Frame.new(1920, 1080)
+    let src = ramp(1920, 1080)
+    let acc: u64 = 0
+    while b.step() {
+        if f.write(Rect { x0: 0, y0: 0, x1: 1920, y1: 1080 }, src, 7680) { acc += 1 }
+    }
+    acc
+}

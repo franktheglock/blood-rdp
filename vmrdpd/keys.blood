@@ -1,0 +1,57 @@
+/// Turning RDP input into QEMU key numbers.
+namespace vmrdpd
+
+/// US-layout key and shift state for a character, or `.None`.
+pub fn key_for(c: u32) -> Option<(u32, bool)> {
+    let plain = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./"
+    let shift = "~!@#$$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?"
+    if c == ' ' { return .Some((57, false)) }
+    if c == '\n' || c == '\r' { return .Some((28, false)) }
+    if c == '\t' { return .Some((15, false)) }
+    if c == 8 { return .Some((14, false)) }
+    if c == 27 { return .Some((1, false)) }
+    if c > 126 || c < 32 { return .None }
+    let b: u8 = c.to_u8()
+    let ps: [u8] = plain
+    let ss: [u8] = shift
+    let i = ps.find_byte(0, ps.len(), b)
+    if i < ps.len() { return .Some((scancode_at(i), false)) }
+    let j = ss.find_byte(0, ss.len(), b)
+    if j < ss.len() { return .Some((scancode_at(j), true)) }
+    .None
+}
+/// Scancodes run in keyboard order, so a position in the tables above gives the key.
+fn scancode_at(i: u64) -> u32 {
+    let n = i.to_u32()
+    if n == 0 { 41 }
+    else if n <= 12 { n + 1 }
+    else if n <= 24 { n + 3 }
+    else if n == 25 { 43 }
+    else if n <= 36 { n + 4 }
+    else { n + 7 }
+}
+
+/// Types one character as US-layout key presses. Characters outside ASCII are skipped.
+pub fn Vm.type_char(mut v: Vm, c: u32) {
+    let .Some(k) = key_for(c) else { return }
+    if k.1 { v.key(42, true) }
+    v.key(k.0, true)
+    v.key(k.0, false)
+    if k.1 { v.key(42, false) }
+}
+
+test "characters map to US scancodes" {
+    assert key_for('a') == .Some((30, false))
+    assert key_for('A') == .Some((30, true))
+    assert key_for('1') == .Some((2, false))
+    assert key_for('=') == .Some((13, false))
+    assert key_for('q') == .Some((16, false))
+    assert key_for(']') == .Some((27, false))
+    assert key_for('\\') == .Some((43, false))
+    assert key_for('\'') == .Some((40, false))
+    assert key_for('z') == .Some((44, false))
+    assert key_for('/') == .Some((53, false))
+    assert key_for('?') == .Some((53, true))
+    assert key_for('$') == .Some((5, true))
+    assert key_for(0xe9) is .None
+}

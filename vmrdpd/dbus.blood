@@ -1,0 +1,403 @@
+/// Just enough D-Bus for QEMU's display interface: both authentication roles, descriptor
+/// passing, and messages in host (little-endian) order.
+namespace vmrdpd
+
+/// The peer closed the connection or broke the protocol.
+@derive(Show)
+pub struct BusGone { pub why: str }
+
+@derive(Copy, Eq, Show)
+enum Auth { ClientWait, ClientFds, ServerWait, Done }
+
+pub struct Bus {
+    pub fd: i32
+    pub dest: str
+    priv auth: Auth
+    priv nul: bool
+    priv rx: std.bytes.Bytes
+    priv fds: Vec<i32>
+    priv tx: std.bytes.Bytes
+    priv serial: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum MsgKind { Call, Return, Error, Signal }
+
+pub struct Msg {
+    pub kind: MsgKind
+    pub serial: u32
+    pub reply_to: u32
+    pub wants_reply: bool
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub sender: str
+    pub sig: str
+    pub fds: Vec<i32>
+    pub body: std.bytes.Bytes
+}
+
+/// Starts as the authenticating client (QEMU's main connection, or a bus).
+pub fn Bus.client(fd: i32, dest: str) -> Bus needs { native.Sys } {
+    let b = Bus.make(fd, dest, .ClientWait)
+    let id = std.bytes.Bytes.new()
+    for c in "${native.Sys.getuid()}".chars() { id.push_hex(c.to_u64(), 2, .Lower) }
+    b.tx.push_byte(0)
+    b.tx.push_str("AUTH EXTERNAL ")
+    b.tx.push_bytes(id)
+    b.tx.push_str("\r\n")
+    b
+}
+/// Starts as the authenticating server. QEMU always plays this role, so only tests use it.
+pub fn Bus.server(fd: i32) -> Bus { Bus.make(fd, "", .ServerWait) }
+fn Bus.make(fd: i32, dest: str, auth: Auth) -> Bus {
+    Bus { fd, dest: dest.clone(), auth, nul: false, rx: std.bytes.Bytes.new(), fds: [], tx: std.bytes.Bytes.new(), serial: 0 }
+}
+pub fn Bus.wants_write(b: Bus) -> bool { !b.tx.is_empty() }
+
+pub fn Bus.close(mut b: Bus) needs { native.Sys } {
+    for f in b.fds { native.Sys.close(f) }
+    b.fds.clear()
+    if b.fd >= 0 { native.Sys.close(b.fd) }
+    b.fd = -1
+}
+
+pub fn Bus.flush(mut b: Bus) needs { native.Sys } fails { BusGone } {
+    while !b.tx.is_empty() {
+        let n = native.Sys.send(b.fd, b.tx)
+        if n == -11 { return }
+        if n < 0 { fail BusGone { why: "write: errno ${0 - n}" } }
+        b.tx.consume(n.to_u64())
+    }
+}
+
+/// Reads whatever has arrived. Call [[Bus.next]] until it answers `.None` afterwards.
+pub fn Bus.fill(mut b: Bus) needs { native.Sys } fails { BusGone } {
+    let got: u32 = 0
+    let fds: [i32; 16] = [-1; 16]
+    // A big inline framebuffer arrives in few large reads instead of many small ones.
+    let room: u64 = if b.rx.len() > 65536 { 4 << 20 } else { 65536 }
+    let at = b.rx.len()
+    b.rx.resize(at + room, 0)
+    let n = native.Sys.recv_fds(b.fd, mut b.rx.slice_mut(at, at + room), mut fds, mut got)
+    b.rx.truncate(at + if n > 0 { n.to_u64() } else { 0 })
+    for i in 0..got { b.fds.push(fds[i]) }
+    if n == -11 { return }
+    if n < 0 { fail BusGone { why: "read: errno ${0 - n}" } }
+    if n == 0 { fail BusGone { why: "closed" } }
+}
+
+priv fn Bus.line(mut b: Bus) -> Option<str> {
+    let d = b.rx.view_of()
+    let end = d.find(0, d.len(), b"\r\n")
+    if end == d.len() { return .None }
+    let s = std.text.from_utf8_lossy(d[..end])
+    b.rx.consume(end + 2)
+    .Some(s)
+}
+
+/// The next whole message, or `.None` when more bytes are needed. Authentication happens here.
+pub fn Bus.next(mut b: Bus) -> Option<Msg> needs { native.Sys } fails { BusGone, rdp.Bad } {
+    while !(b.auth is .Done) {
+        if b.auth is .ServerWait && !b.nul && b.rx.len() > 0 {
+            if b.rx.byte(0) != 0 { fail BusGone { why: "authentication" } }
+            b.rx.consume(1)
+            b.nul = true
+        }
+        let .Some(l) = b.line() else { return .None }
+        match b.auth {
+            .ClientWait => {
+                if !l.starts_with("OK") { fail BusGone { why: "authentication refused: $l" } }
+                b.tx.push_str("NEGOTIATE_UNIX_FD\r\n")
+                b.auth = .ClientFds
+            }
+            .ClientFds => {
+                if !l.starts_with("AGREE") { fail BusGone { why: "no descriptor passing: $l" } }
+                b.tx.push_str("BEGIN\r\n")
+                b.auth = .Done
+            }
+            .ServerWait => {
+                // Only tests reach this, over a private socket pair.
+                if l.starts_with("AUTH EXTERNAL ") || l.starts_with("DATA") { b.tx.push_str("OK 6c616d70726f746f636f6c7664703031\r\n") }
+                else if l.starts_with("AUTH EXTERNAL") { b.tx.push_str("DATA\r\n") }
+                else if l.starts_with("AUTH") { b.tx.push_str("REJECTED EXTERNAL\r\n") }
+                else if l.starts_with("NEGOTIATE_UNIX_FD") { b.tx.push_str("AGREE_UNIX_FD\r\n") }
+                else if l.starts_with("BEGIN") { b.auth = .Done }
+                else { b.tx.push_str("ERROR\r\n") }
+            }
+            .Done => {}
+        }
+        b.flush()?
+    }
+    if b.rx.len() < 16 { return .None }
+    let r = rdp.In.new(b.rx)
+    if r.u8()? != 'l' { fail BusGone { why: "byte order" } }
+    let kind = r.u8()?
+    let flags = r.u8()?
+    r.skip(1)?
+    let body = r.u32()?.to_u64()
+    let serial = r.u32()?
+    let fields = r.u32()?.to_u64()
+    if body > 128 << 20 || fields > 1 << 20 { fail BusGone { why: "message size" } }
+    let start = (16 + fields + 7) / 8 * 8
+    if b.rx.len() < start + body { return .None }
+    let m = Msg {
+        kind: match kind { 1 => .Call, 2 => .Return, 3 => .Error, _ => .Signal }
+        serial, reply_to: 0, wants_reply: flags & 1 == 0
+        path: "", iface: "", member: "", sender: "", sig: "", fds: [], body: std.bytes.Bytes.new()
+    }
+    let nfds: u32 = 0
+    while r.at < 16 + fields {
+        r.at = (r.at + 7) / 8 * 8
+        let code = r.u8()?
+        let sl = r.u8()?.to_u64()
+        let t = r.take(sl + 1)?[0]
+        if t == 'u' {
+            r.at = (r.at + 3) / 4 * 4
+            let v = r.u32()?
+            if code == 5 { m.reply_to = v }
+            if code == 9 { nfds = v }
+            continue
+        }
+        let n: u64 = 0
+        if t == 'g' { n = r.u8()?.to_u64() } else {
+            r.at = (r.at + 3) / 4 * 4
+            n = r.u32()?.to_u64()
+        }
+        let s = std.text.from_utf8_lossy(r.take(n)?)
+        r.skip(1)?
+        match code {
+            1 => m.path = s
+            2 => m.iface = s
+            3 | 4 => m.member = s
+            7 => m.sender = s
+            8 => m.sig = s
+            _ => {}
+        }
+    }
+    for _ in 0..nfds {
+        if b.fds.len() == 0 { fail BusGone { why: "missing descriptor" } }
+        m.fds.push(b.fds.remove(0) ?? -1)
+    }
+    m.body.push_bytes(b.rx.view_range(start, start + body))
+    b.rx.consume(start + body)
+    .Some(m)
+}
+
+// ---------------------------------------------------------------- writing
+
+/// A message body under construction.
+pub struct Body { pub sig: str, pub b: std.bytes.Bytes }
+pub fn Body.new() -> Body { Body { sig: "", b: std.bytes.Bytes.new() } }
+fn align(mut o: std.bytes.Bytes, n: u64) { o.resize((o.len() + n - 1) / n * n, 0) }
+pub fn Body.u32(mut a: Body, v: u32) {
+    align(mut a.b, 4)
+    a.sig.push("u")
+    a.b.push_u32_le(v)
+}
+pub fn Body.i32(mut a: Body, v: i32) {
+    align(mut a.b, 4)
+    a.sig.push("i")
+    a.b.push_u32_le(v.to_u32())
+}
+pub fn Body.u16(mut a: Body, v: u16) {
+    align(mut a.b, 2)
+    a.sig.push("q")
+    a.b.push_u16_le(v)
+}
+/// The index of a descriptor sent alongside the message.
+pub fn Body.fd(mut a: Body, v: u32) {
+    align(mut a.b, 4)
+    a.sig.push("h")
+    a.b.push_u32_le(v)
+}
+fn push_string(mut o: std.bytes.Bytes, s: str) {
+    align(mut o, 4)
+    o.push_u32_le(s.len().to_u32())
+    o.push_str(s)
+    o.push_byte(0)
+}
+pub fn Body.str(mut a: Body, s: str) {
+    a.sig.push("s")
+    push_string(mut a.b, s)
+}
+fn push_strings(mut o: std.bytes.Bytes, xs: [str]) {
+    align(mut o, 4)
+    let at = o.len()
+    o.push_u32_le(0)
+    for x in xs { push_string(mut o, x) }
+    let n = o.len() - at - 4
+    o.put_u32_le(at, n.to_u32())
+}
+pub fn Body.strs(mut a: Body, xs: [str]) {
+    a.sig.push("as")
+    push_strings(mut a.b, xs)
+}
+pub fn Body.bytes(mut a: Body, d: [u8]) {
+    align(mut a.b, 4)
+    a.sig.push("ay")
+    a.b.push_u32_le(d.len().to_u32())
+    a.b.push_bytes(d)
+}
+/// `a{sv}` holding one `as` property, or nothing when `name` is empty.
+pub fn Body.props(mut a: Body, name: str, xs: [str]) {
+    align(mut a.b, 4)
+    a.sig.push("a{sv}")
+    let at = a.b.len()
+    a.b.push_u32_le(0)
+    align(mut a.b, 8)
+    let from = a.b.len()
+    if !name.is_empty() {
+        push_string(mut a.b, name)
+        a.b.push_bytes(b"\x02as\x00")
+        push_strings(mut a.b, xs)
+    }
+    let n = a.b.len() - from
+    a.b.put_u32_le(at, n.to_u32())
+}
+/// A variant holding `as`.
+pub fn Body.variant_strs(mut a: Body, xs: [str]) {
+    a.sig.push("v")
+    a.b.push_bytes(b"\x02as\x00")
+    push_strings(mut a.b, xs)
+}
+
+priv fn Bus.write(mut b: Bus, kind: u8, flags: u8, fields: [(u8, str)], reply_to: u32, body: Body, nfds: u32) -> u32 {
+    b.serial += 1
+    let o = std.bytes.Bytes.new()
+    o.push_byte('l')
+    o.push_byte(kind)
+    o.push_byte(flags)
+    o.push_byte(1)
+    o.push_u32_le(body.b.len().to_u32())
+    o.push_u32_le(b.serial)
+    o.push_u32_le(0)
+    for f in fields {
+        if f.1.is_empty() { continue }
+        align(mut o, 8)
+        o.push_byte(f.0)
+        if f.0 == 8 {
+            o.push_bytes(b"\x01g\x00")
+            o.push_byte(f.1.len().to_u8())
+            o.push_str(f.1)
+            o.push_byte(0)
+        } else {
+            o.push_bytes(if f.0 == 1 { b"\x01o\x00" } else { b"\x01s\x00" })
+            push_string(mut o, f.1)
+        }
+    }
+    for q in [(5u8, reply_to), (9u8, nfds)] {
+        if q.1 == 0 { continue }
+        align(mut o, 8)
+        o.push_byte(q.0)
+        o.push_bytes(b"\x01u\x00")
+        o.push_u32_le(q.1)
+    }
+    let n = o.len() - 16
+    o.put_u32_le(12, n.to_u32())
+    align(mut o, 8)
+    b.tx.push_bytes(o)
+    b.tx.push_bytes(body.b)
+    b.serial
+}
+
+/// Queues a method call and returns its serial. Flags: 1 = no reply wanted.
+pub fn Bus.call(mut b: Bus, path: str, iface: str, member: str, body: Body, flags: u8) -> u32 {
+    let fields = [(1u8, path.clone()), (2u8, iface.clone()), (3u8, member.clone()), (6u8, b.dest.clone()), (8u8, body.sig.clone())]
+    b.write(1, flags, fields, 0, body, 0)
+}
+/// Sends a call that carries one descriptor, waiting for the socket if it is full.
+pub fn Bus.call_fd(mut b: Bus, path: str, iface: str, member: str, pass: i32) -> u32 needs { native.Sys } fails { BusGone } {
+    while b.wants_write() {
+        b.flush()?
+        if b.wants_write() { native.Sys.sleep_us(500) }
+    }
+    let body = Body.new()
+    body.fd(0)
+    let fields = [(1u8, path.clone()), (2u8, iface.clone()), (3u8, member.clone()), (6u8, b.dest.clone()), (8u8, "h")]
+    let serial = b.write(1, 0, fields, 0, body, 1)
+    let n = native.Sys.send_fd(b.fd, b.tx, pass)
+    if n <= 0 { fail BusGone { why: "write: errno ${0 - n}" } }
+    b.tx.consume(n.to_u64())
+    serial
+}
+pub fn Bus.reply(mut b: Bus, m: Msg, body: Body) {
+    if !m.wants_reply { return }
+    let _ = b.write(2, 1, [(6u8, m.sender.clone()), (8u8, body.sig.clone())], m.serial, body, 0)
+}
+pub fn Bus.reply_error(mut b: Bus, m: Msg, name: str) {
+    if !m.wants_reply { return }
+    let _ = b.write(3, 1, [(4u8, name.clone()), (6u8, m.sender.clone())], m.serial, Body.new(), 0)
+}
+
+/// Aligned readers for message bodies.
+pub fn arg_u32(mut r: rdp.In) -> u32 fails { rdp.Bad } {
+    r.at = (r.at + 3) / 4 * 4
+    r.u32()?
+}
+pub fn arg_i32(mut r: rdp.In) -> i32 fails { rdp.Bad } { arg_u32(mut r)?.to_i32() }
+pub fn arg_u64(mut r: rdp.In) -> u64 fails { rdp.Bad } {
+    r.at = (r.at + 7) / 8 * 8
+    r.u64()?
+}
+pub fn arg_str(mut r: rdp.In) -> str fails { rdp.Bad } {
+    let n = arg_u32(mut r)?.to_u64()
+    let s = std.text.from_utf8_lossy(r.take(n)?)
+    r.skip(1)?
+    s
+}
+/// An `ay` argument as its range inside the body.
+pub fn arg_bytes(mut r: rdp.In) -> (u64, u64) fails { rdp.Bad } {
+    let n = arg_u32(mut r)?.to_u64()
+    let from = r.at
+    r.skip(n)?
+    (from, from + n)
+}
+pub fn arg_strs(mut r: rdp.In) -> Vec<str> fails { rdp.Bad } {
+    let n = arg_u32(mut r)?.to_u64()
+    let end = r.at + n
+    let out: Vec<str> = []
+    while r.at < end { out.push(arg_str(mut r)?) }
+    out
+}
+/// Skips a variant's signature and answers its first letter.
+pub fn arg_variant(mut r: rdp.In) -> u8 fails { rdp.Bad } {
+    let n = r.u8()?.to_u64()
+    if n == 0 { fail rdp.Bad { what: "variant" } }
+    r.take(n + 1)?[0]
+}
+
+test "messages survive both authentication roles" {
+    provide { native.Sys } {
+        let (x, y) = native.socketpair()?
+        native.Sys.nonblock(x)
+        native.Sys.nonblock(y)
+        let a = Bus.client(x, "")
+        let b = Bus.server(y)
+        let body = Body.new()
+        body.u16(3)
+        body.str("héllo")
+        body.i32(-7)
+        body.strs(["a", "bc"])
+        for _ in 0..8 {
+            a.flush()?
+            b.fill()?
+            assert b.next()? is .None
+            a.fill()?
+            assert a.next()? is .None
+            if a.auth is .Done { break }
+        }
+        a.call("/p", "i.f", "M", body, 0)
+        a.flush()?
+        b.fill()?
+        let .Some(m) = b.next()? else { return }
+        assert m.path == "/p" && m.member == "M" && m.sig == "qsias"
+        let r = rdp.In.new(m.body)
+        assert r.u16()? == 3
+        assert arg_str(mut r)? == "héllo"
+        assert arg_i32(mut r)? == -7
+        assert arg_strs(mut r)? == ["a", "bc"]
+        a.close()
+        b.close()
+    }
+}

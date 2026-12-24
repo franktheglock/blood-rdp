@@ -1,0 +1,371 @@
+/// Copying files out of the guest through the QEMU guest agent.
+///
+/// Requests run one at a time and never block: a guest that stops answering costs the feature,
+/// not the display.
+namespace vmrdpd
+
+pub struct GuestFile { pub path: str, pub file: rdp.ClipFile }
+
+@derive(Copy, Eq, Show)
+enum Step { Down, Sync, Idle, Exec, ExecWait, ProbeOpen, ProbeSeek, ProbeClose, ReadOpen, ReadSeek, Read, Close }
+
+@derive(Copy)
+struct Range { stream: u32, index: u64, offset: u64, count: u64 }
+
+pub enum AgentEvent {
+    /// [[Agent.files]] holds the files behind the last probe.
+    Files
+    Range { stream: u32, ok: bool, data: std.bytes.Bytes }
+}
+
+pub struct Agent {
+    path: str
+    pub fd: i32
+    step: Step
+    /// When to poll a running command, or give up on a reply.
+    pub due: i64
+    rx: std.bytes.Bytes
+    sync: i64
+    pid: i64
+    want: Vec<str>
+    roots: Vec<str>
+    at: u64
+    found: Vec<GuestFile>
+    pub files: Vec<GuestFile>
+    asks: Vec<Range>
+    handle: i64
+    handle_for: u64
+    buf: std.bytes.Bytes
+    pub events: Vec<AgentEvent>
+}
+
+const REPLY_LIMIT_US: i64 = 10_000_000
+/// The socket serves one client at a time, and backups and host tools need it too, so it is given
+/// up as soon as there is nothing left to ask.
+const IDLE_LIMIT_US: i64 = 500_000
+const READ_CHUNK: u64 = 1 << 20
+const MOST_FILES: u64 = 5000
+
+pub fn Agent.new(path: str) -> Agent {
+    Agent {
+        path: path.clone(), fd: -1, step: .Down, due: std.i64.MAX, rx: std.bytes.Bytes.new(), sync: 0, pid: 0
+        want: [], roots: [], at: 0, found: [], files: [], asks: [], handle: -1, handle_for: 0
+        buf: std.bytes.Bytes.new(), events: []
+    }
+}
+pub fn Agent.close(mut a: Agent) needs { native.Sys } {
+    if a.fd >= 0 { native.Sys.close(a.fd) }
+    a.fd = -1
+    a.step = .Down
+    a.due = std.i64.MAX
+    a.handle = -1
+    a.rx.clear()
+    a.want.clear()
+    for r in a.asks { a.events.push(.Range { stream: r.stream, ok: false, data: std.bytes.Bytes.new() }) }
+    a.asks.clear()
+}
+
+/// Looks up the files that copied `text` names. Answers with `Files` when there are any.
+pub fn Agent.probe(mut a: Agent, text: str, now: i64) needs { native.Sys } {
+    a.files.clear()
+    let p = file_paths(text)
+    if p.len() == 0 { return }
+    a.want = move p
+    a.kick(now)
+}
+/// Reads part of file `index`. Answers with `Range`.
+pub fn Agent.read(mut a: Agent, stream: u32, index: u64, offset: u64, count: u64, now: i64) needs { native.Sys } {
+    if index >= a.files.len() || a.files[index].file.dir {
+        a.events.push(.Range { stream, ok: false, data: std.bytes.Bytes.new() })
+        return
+    }
+    a.asks.push(Range { stream, index, offset, count: std.num.min(count, 16 << 20) })
+    a.kick(now)
+}
+
+priv fn Agent.send(mut a: Agent, cmd: str, args: str, next: Step, now: i64) needs { native.Sys } {
+    let line = if args.is_empty() { "{\"execute\":\"$cmd\"}\n" } else { "{\"execute\":\"$cmd\",\"arguments\":{$args}}\n" }
+    a.step = next
+    a.due = now + REPLY_LIMIT_US
+    if native.Sys.send(a.fd, std.bytes.of_str(line)) != line.len().to_i64() { a.close() }
+}
+/// Starts the next piece of work if none is running.
+priv fn Agent.kick(mut a: Agent, now: i64) needs { native.Sys } {
+    if a.step is .Down {
+        a.fd = native.Sys.unix_connect(native.cstr(a.path))
+        if a.fd < 0 {
+            a.close()
+            return
+        }
+        native.Sys.nonblock(a.fd)
+        // Whatever an earlier client left half-said ends here.
+        a.sync = now & 0x3fffffff
+        a.send("guest-sync", "\"id\":${a.sync}", .Sync, now)
+        return
+    }
+    if !(a.step is .Idle) { return }
+    if a.want.len() > 0 {
+        a.roots = std.mem.replace(mut a.want, [])
+        a.found.clear()
+        a.at = 0
+        if a.handle >= 0 {
+            // The old file list is about to go; so must its open file.
+            a.want = std.mem.replace(mut a.roots, [])
+            a.drop_handle(now)
+            return
+        }
+        let list = ""
+        for r in a.roots { list.push(",${json_str(r)}") }
+        let script = "find \"$$@\" \\( -type f -o -type d \\) -exec stat -c '%F|%s|%n' {} + | head -n ${MOST_FILES + 1}"
+        a.send("guest-exec", "\"path\":\"/bin/sh\",\"arg\":[\"-c\",${json_str(script)},\"sh\"$list],\"capture-output\":true", .Exec, now)
+        return
+    }
+    if a.asks.len() > 0 {
+        let r = a.asks[0]
+        if a.handle >= 0 && a.handle_for != r.index {
+            a.drop_handle(now)
+            return
+        }
+        if a.handle < 0 {
+            a.handle_for = r.index
+            a.send("guest-file-open", "\"path\":${json_str(a.files[r.index].path)},\"mode\":\"rb\"", .ReadOpen, now)
+            return
+        }
+        a.buf.clear()
+        a.send("guest-file-seek", "\"handle\":${a.handle},\"offset\":${r.offset},\"whence\":0", .ReadSeek, now)
+        return
+    }
+    a.due = now + IDLE_LIMIT_US
+}
+priv fn Agent.drop_handle(mut a: Agent, now: i64) needs { native.Sys } {
+    let h = a.handle
+    a.handle = -1
+    a.send("guest-file-close", "\"handle\":$h", .Close, now)
+}
+priv fn Agent.read_more(mut a: Agent, now: i64) needs { native.Sys } {
+    let n = std.num.min(a.asks[0].count - a.buf.len(), READ_CHUNK)
+    a.send("guest-file-read", "\"handle\":${a.handle},\"count\":$n", .Read, now)
+}
+priv fn Agent.finish_read(mut a: Agent, ok: bool) {
+    let r = a.asks.remove(0) ?? { return }
+    a.events.push(.Range { stream: r.stream, ok, data: std.mem.replace(mut a.buf, std.bytes.Bytes.new()) })
+    a.step = .Idle
+}
+
+/// Handles replies, retries and timeouts. Call when the socket is readable or `due` has passed.
+pub fn Agent.pump(mut a: Agent, ready: bool, now: i64) needs { native.Sys } {
+    if a.fd < 0 { return }
+    if ready {
+        let buf: Vec<u8> = Vec.zeroed_u8(1 << 16)
+        while true {
+            let n = native.Sys.recv(a.fd, mut buf.view_of_mut())
+            if n == -11 { break }
+            if n <= 0 {
+                a.close()
+                return
+            }
+            a.rx.push_bytes(buf.view_of()[..n.to_u64()])
+        }
+        while a.fd >= 0 {
+            let end = a.rx.view_of().find_byte(0, a.rx.len(), '\n')
+            if end == a.rx.len() { break }
+            let line = a.rx.view_range(0, end).to_vec()
+            a.rx.consume(end + 1)
+            try { a.on_reply(line, now)? } catch { std.json.Bad { .. } => {} }
+        }
+    }
+    if a.fd >= 0 && now >= a.due {
+        if a.step is .ExecWait { a.send("guest-exec-status", "\"pid\":${a.pid}", .ExecWait, now) }
+        else if a.step is .Idle && a.handle >= 0 { a.drop_handle(now) }
+        else { a.close() }
+    }
+}
+
+priv fn Agent.on_reply(mut a: Agent, line: [u8], now: i64) needs { native.Sys } fails { std.json.Bad } {
+    let r = std.json.Cursor.new(line).get_field("return")?
+    let step = a.step
+    match step {
+        .Sync => {
+            let same = if r is .Some(v) { (v.as_i64() ?? -1) == a.sync } else { false }
+            if !same { return }
+            a.step = .Idle
+        }
+        .Exec => {
+            if r is .Some(v) {
+                a.pid = v.field("pid")?.as_i64()?
+                a.step = .ExecWait
+                a.due = now + 10_000
+                return
+            }
+            // No shell, or running commands is not allowed: look the files up one by one.
+            a.probe_next(now)
+            return
+        }
+        .ExecWait => {
+            let .Some(v) = r else {
+                a.probe_next(now)
+                return
+            }
+            if !v.bool_or("exited", false)? {
+                a.due = now + 20_000
+                return
+            }
+            if v.opt_str("out-data")? is .Some(d) { a.read_listing(std.text.from_utf8_lossy(b64(d))) }
+            a.settle()
+        }
+        .ProbeOpen => {
+            let .Some(v) = r else {
+                a.at += 1
+                a.probe_next(now)
+                return
+            }
+            a.handle = v.as_i64()?
+            a.send("guest-file-seek", "\"handle\":${a.handle},\"offset\":0,\"whence\":2", .ProbeSeek, now)
+            return
+        }
+        .ProbeSeek => {
+            if r is .Some(v) {
+                let size = v.u64_or("position", std.u64.MAX)?
+                let path = a.roots[a.at].clone()
+                // Seeking in a folder answers nonsense; folders need the listing above.
+                if size < 1 << 50 { a.found.push(GuestFile { path: path.clone(), file: rdp.ClipFile { name: base_name(path), size, dir: false } }) }
+            }
+            let h = a.handle
+            a.handle = -1
+            a.send("guest-file-close", "\"handle\":$h", .ProbeClose, now)
+            return
+        }
+        .ProbeClose => {
+            a.at += 1
+            a.probe_next(now)
+            return
+        }
+        .ReadOpen => {
+            if r is .Some(v) {
+                a.handle = v.as_i64()?
+                a.step = .Idle
+            } else { a.finish_read(false) }
+        }
+        .ReadSeek => {
+            if r is .Some(_) {
+                a.read_more(now)
+                return
+            }
+            a.finish_read(false)
+        }
+        .Read => {
+            let .Some(v) = r else {
+                a.finish_read(false)
+                a.kick(now)
+                return
+            }
+            let d = b64(v.str_or("buf-b64", "")?)
+            a.buf.push_bytes(d)
+            if d.len() > 0 && !v.bool_or("eof", false)? && a.asks.len() > 0 && a.buf.len() < a.asks[0].count {
+                a.read_more(now)
+                return
+            }
+            a.finish_read(true)
+        }
+        .Close => a.step = .Idle
+        .Idle | .Down => {}
+    }
+    a.kick(now)
+}
+fn b64(s: str) -> Vec<u8> { std.enc.base64_decode_vec(s, .Standard) ?? [] }
+
+priv fn Agent.probe_next(mut a: Agent, now: i64) needs { native.Sys } {
+    if a.at < a.roots.len() {
+        a.send("guest-file-open", "\"path\":${json_str(a.roots[a.at])},\"mode\":\"rb\"", .ProbeOpen, now)
+        return
+    }
+    a.settle()
+    a.kick(now)
+}
+priv fn Agent.settle(mut a: Agent) {
+    a.step = .Idle
+    a.files = std.mem.replace(mut a.found, [])
+    if a.files.len() > 0 { a.events.push(.Files) }
+}
+/// Parses `type|size|path` lines.
+priv fn Agent.read_listing(mut a: Agent, text: str) {
+    for line in text.split("\n") {
+        let p1 = line.find("|") ?? { continue }
+        let rest = line[p1 + 1..]
+        let p2 = rest.find("|") ?? { continue }
+        let path = rest[p2 + 1..]
+        let dir = line.starts_with("directory")
+        if a.found.len() >= MOST_FILES { break }
+        for r in a.roots {
+            if path != r && !path.starts_with("$r/") { continue }
+            let from = r.len() - base_name(r).len()
+            let name = path[from..].clone()
+            if rdp.safe_name(name) && name.len() < 260 {
+                a.found.push(GuestFile { path: path.clone(), file: rdp.ClipFile { name, size: if dir { 0 } else { std.num.parse_u64(rest[..p2]) ?? 0 }, dir } })
+            }
+            break
+        }
+    }
+}
+
+fn base_name(p: str) -> str {
+    let at: u64 = 0
+    for i in 0..p.len() { if p.byte(i) == '/' || p.byte(i) == '\\' { at = i + 1 } }
+    p[at..].clone()
+}
+/// Absolute paths or `file://` addresses, one per line, as file managers copy them. Empty when
+/// any line is something else, because then it is just text.
+pub fn file_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let s = l.trim().clone()
+        if s.is_empty() || (out.len() == 0 && (s == "copy" || s == "cut" || s == "x-special/nautilus-clipboard")) { continue }
+        if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' { s = s[1..s.len() - 1].clone() }
+        if s.starts_with("file://") {
+            let raw = s[7..]
+            let b: Vec<u8> = []
+            let i: u64 = 0
+            while i < raw.len() {
+                if raw.byte(i) == '%' && i + 2 < raw.len() + 0 {
+                    let h = hex(raw.byte(i + 1)) * 16 + hex(raw.byte(i + 2))
+                    b.push(h.to_u8())
+                    i += 3
+                } else {
+                    b.push(raw.byte(i))
+                    i += 1
+                }
+            }
+            s = std.text.from_utf8_lossy(b)
+        }
+        let unix = s.len() > 1 && s.byte(0) == '/' && s.byte(1) != '/'
+        let dos = s.len() > 3 && s.byte(1) == ':' && s.byte(2) == '\\'
+        if !unix && !dos { return [] }
+        while unix && s.len() > 1 && s.ends_with("/") { s = s[..s.len() - 1].clone() }
+        out.push(s)
+        if out.len() > 200 { return [] }
+    }
+    out
+}
+fn hex(c: u8) -> u32 {
+    let n = c.to_u32()
+    if n >= '0' && n <= '9' { n - 48 } else if n >= 'a' && n <= 'f' { n - 87 } else if n >= 'A' && n <= 'F' { n - 55 } else { 0 }
+}
+
+test "copied paths are told apart from text" {
+    assert file_paths("/a/b\n/c d/\n") == ["/a/b", "/c d"]
+    assert file_paths("file:///x/a%20b.txt\r\n") == ["/x/a b.txt"]
+    assert file_paths("\"C:\\Users\\me\\a.txt\"") == ["C:\\Users\\me\\a.txt"]
+    assert file_paths("hello").len() == 0
+    assert file_paths("/usr is a folder\nnot this").len() == 0
+    assert file_paths("// comment").len() == 0
+    assert base_name("C:\\x\\y.txt") == "y.txt" && base_name("/a/b") == "b"
+}
+test "listings become relative names" {
+    let a = Agent.new("")
+    a.roots = ["/home/me/dir", "/home/me/f.txt"]
+    a.read_listing("directory|4096|/home/me/dir\nregular file|7|/home/me/dir/x|y\nregular empty file|0|/home/me/f.txt\n")
+    assert a.found.len() == 3
+    assert a.found[0].file.dir && a.found[0].file.name == "dir"
+    assert a.found[1].file.name == "dir/x|y" && a.found[1].file.size == 7
+    assert a.found[2].file.name == "f.txt" && !a.found[2].file.dir
+}

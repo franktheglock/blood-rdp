@@ -1,0 +1,14 @@
+/// `native`: the only C in this project. File descriptor passing, OpenSSL and libavcodec.
+Package {
+    name: "native"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: ["np_*"]
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

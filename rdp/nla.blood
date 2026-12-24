@@ -1,0 +1,710 @@
+/// Network Level Authentication: NTLMv2 (MS-NLMP) inside CredSSP (MS-CSSP), for either end.
+/// MD4, MD5 and RC4 are here because NTLM is defined with them; the exchange runs inside TLS.
+namespace rdp
+
+/// MD4 (RFC 1320).
+@overflow(wrap)
+pub fn md4(data: [u8]) -> [u8; 16] {
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(data)
+    m.push_byte(0x80)
+    while m.len() % 64 != 56 { m.push_byte(0) }
+    m.push_u64_le(data.len() * 8)
+    let a: u32 = 0x67452301
+    let b: u32 = 0xefcdab89
+    let c: u32 = 0x98badcfe
+    let d: u32 = 0x10325476
+    let at: u64 = 0
+    while at < m.len() {
+        let (a0, b0, c0, d0) = (a, b, c, d)
+        for i in 0..48u64 {
+            let r = i / 16
+            let j = i % 16
+            let f: u32 = 0
+            let k: u64 = 0
+            let s: u32 = 0
+            if r == 0 {
+                f = (b & c) | (~b & d)
+                k = j
+                s = [3u32, 7u32, 11u32, 19u32][j % 4]
+            } else if r == 1 {
+                f = ((b & c) | (b & d) | (c & d)) + 0x5a827999
+                k = (j % 4) * 4 + j / 4
+                s = [3u32, 5u32, 9u32, 13u32][j % 4]
+            } else {
+                f = (b ^ c ^ d) + 0x6ed9eba1
+                k = [0u64, 8u64, 4u64, 12u64, 2u64, 10u64, 6u64, 14u64, 1u64, 9u64, 5u64, 13u64, 3u64, 11u64, 7u64, 15u64][j]
+                s = [3u32, 9u32, 11u32, 15u32][j % 4]
+            }
+            let t = (a + f + std.bytes.load_u32_le(m, at + k * 4)).rotate_left(s)
+            a = d
+            d = c
+            c = b
+            b = t
+        }
+        a += a0
+        b += b0
+        c += c0
+        d += d0
+        at += 64
+    }
+    let out: [u8; 16] = [0; 16]
+    let w = [a, b, c, d]
+    for i in 0..16u64 { out[i] = (w[i / 4] >> ((i % 4) * 8).to_u32()).to_u8() }
+    out
+}
+
+pub fn hmac_md5(key: [u8], data: [u8]) -> [u8; 16] {
+    let k: [u8; 64] = [0; 64]
+    if key.len() > 64 {
+        let h = std.crypto.md5(key)
+        for i in 0..16u64 { k[i] = h[i] }
+    } else {
+        for i in 0..key.len() { k[i] = key[i] }
+    }
+    let inner = std.bytes.Bytes.with_capacity(64 + data.len())
+    for b in k { inner.push_byte(b ^ 0x36) }
+    inner.push_bytes(data)
+    let outer = std.bytes.Bytes.with_capacity(80)
+    for b in k { outer.push_byte(b ^ 0x5c) }
+    outer.push_bytes(std.crypto.md5(inner))
+    std.crypto.md5(outer)
+}
+
+pub struct Rc4 { priv s: Vec<u8>, priv i: u8, priv j: u8 }
+@overflow(wrap)
+pub fn Rc4.new(key: [u8]) -> Rc4 {
+    let s: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..256u64 { s.push(i.to_u8()) }
+    let j: u8 = 0
+    for i in 0..256u64 {
+        j = j + s[i] + key[i % key.len()]
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    Rc4 { s: move s, i: 0, j: 0 }
+}
+@overflow(wrap)
+pub fn Rc4.apply(mut c: Rc4, d: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(d.len())
+    for x in d {
+        c.i = c.i + 1
+        let a = c.s[c.i]
+        c.j = c.j + a
+        let b = c.s[c.j]
+        c.s[c.i] = b
+        c.s[c.j] = a
+        o.push_byte(x ^ c.s[a + b])
+    }
+    o
+}
+
+// ---------------------------------------------------------------- NTLM
+
+/// NTLM message sealing for one direction.
+pub struct Sealer {
+    priv sign: [u8; 16]
+    priv rc4: Rc4
+    priv seq: u32
+}
+fn Sealer.new(session: [u8], client_to_server: bool) -> Sealer {
+    let dir = if client_to_server { "client-to-server" } else { "server-to-client" }
+    let a = std.bytes.Bytes.new()
+    a.push_bytes(session)
+    a.push_str("session key to $dir signing key magic constant\0")
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(session)
+    b.push_str("session key to $dir sealing key magic constant\0")
+    Sealer { sign: std.crypto.md5(a), rc4: Rc4.new(std.crypto.md5(b)), seq: 0 }
+}
+fn Sealer.tag(mut s: Sealer, plain: [u8]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_u32_le(s.seq)
+    m.push_bytes(plain)
+    let h = hmac_md5(s.sign, m)
+    let o = std.bytes.Bytes.new()
+    o.push_u32_le(1)
+    o.push_bytes(s.rc4.apply(h[0..8]))
+    o.push_u32_le(s.seq)
+    s.seq += 1
+    o
+}
+pub fn Sealer.seal(mut s: Sealer, plain: [u8]) -> std.bytes.Bytes {
+    let c = s.rc4.apply(plain)
+    let o = s.tag(plain)
+    o.push_bytes(c)
+    o
+}
+pub fn Sealer.open(mut s: Sealer, sealed: [u8]) -> std.bytes.Bytes fails { Bad } {
+    if sealed.len() < 16 { fail Bad { what: "ntlm signature" } }
+    let p = s.rc4.apply(sealed[16..])
+    if !std.crypto.ct_eq(s.tag(p), sealed[..16]) { fail Bad { what: "ntlm signature" } }
+    p
+}
+
+fn ntowf(user: str, domain: str, password: str) -> [u8; 16] {
+    let id = std.bytes.Bytes.new()
+    push_utf16(mut id, upper(user))
+    push_utf16(mut id, domain)
+    hmac_md5(md4(utf16(password)), id)
+}
+/// Uppercases ASCII, Latin-1, Greek and Cyrillic, the letters account names use in practice.
+fn upper(s: str) -> str {
+    let o = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let latin = (c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xfe && c != 0xf7)
+        let other = (c >= 0x3b1 && c <= 0x3c9 && c != 0x3c2) || (c >= 0x430 && c <= 0x44f)
+        let down: u32 = if latin || other { 32 } else if c >= 0x450 && c <= 0x45f { 80 } else { 0 }
+        o.push_scalar(c - down)
+    }
+    std.text.from_utf8_lossy(o)
+}
+
+const NTLM_FLAGS: u32 = 0xe2888235
+const NTLM_VERSION: [u8; 8] = b"\x0a\x00\x63\x45\x00\x00\x00\x0f"
+
+fn ntlm_field(d: [u8], at: u64) -> [u8] from { d } fails { Bad } {
+    let r = In.new(d)
+    r.skip(at)?
+    let n = r.u16()?.to_u64()
+    r.skip(2)?
+    let off = r.u32()?.to_u64()
+    if off > d.len() || n > d.len() - off { fail Bad { what: "ntlm field" } }
+    d[off..off + n]
+}
+fn ntlm_kind(d: [u8]) -> u32 {
+    if d.len() < 12 || !d[..8].eq(b"NTLMSSP\x00") { 0 } else { std.bytes.load_u32_le(d, 8) }
+}
+fn put_field(mut o: std.bytes.Bytes, at: u64, d: [u8]) {
+    o.put_u16_le(at, d.len().to_u16())
+    o.put_u16_le(at + 2, d.len().to_u16())
+    o.put_u32_le(at + 4, o.len().to_u32())
+    o.push_bytes(d)
+}
+
+fn ntlm_challenge(client_flags: u32, nonce: [u8], host: str, unix_time: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(b"NTLMSSP\x00\x02\x00\x00\x00")
+    o.resize(56, 0)
+    let keep = client_flags | 0x02800200
+    o.put_u32_le(20, (NTLM_FLAGS & keep) | 0x00810200)
+    o.copy_from_slice(24, nonce, 0, 8)
+    o.copy_from_slice(48, NTLM_VERSION, 0, 8)
+    let name = utf16(host)
+    put_field(mut o, 12, name)
+    let t = std.bytes.Bytes.new()
+    for id in [2u16, 1u16, 4u16, 3u16] {
+        t.push_u16_le(id)
+        t.push_u16_le(name.len().to_u16())
+        t.push_bytes(name)
+    }
+    t.push_u16_le(7)
+    t.push_u16_le(8)
+    t.push_u64_le((unix_time + 11_644_473_600) * 10_000_000)
+    t.push_u32_le(0)
+    put_field(mut o, 40, t)
+    o
+}
+
+/// A finished NTLM exchange.
+struct Session {
+    key: std.bytes.Bytes
+    user: str
+    domain: str
+}
+
+/// Checks a client's AUTHENTICATE message. `password_of` answers the password for a user.
+fn ntlm_verify(nego: [u8], chal: [u8], auth: [u8], password: str, user_want: str) -> Session fails { Bad, Denied } {
+    if ntlm_kind(auth) != 3 { fail Bad { what: "ntlm authenticate" } }
+    let nt = ntlm_field(auth, 20)?
+    let domain = from_utf16(ntlm_field(auth, 28)?)
+    let user = from_utf16(ntlm_field(auth, 36)?)
+    let flags = std.bytes.load_u32_le(auth, 60)
+    if nt.len() < 44 { fail Denied { user } }
+    // Always run the full computation so a wrong user name costs the same time.
+    let key = ntowf(user, domain, password)
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(chal[24..32])
+    m.push_bytes(nt[16..])
+    let proof = hmac_md5(key, m)
+    let same_user = upper(user) == upper(user_want)
+    if !std.crypto.ct_eq(proof, nt[..16]) || !same_user { fail Denied { user } }
+    let base = hmac_md5(key, proof)
+    let session = std.bytes.Bytes.new()
+    if flags & 0x40000000 != 0 {
+        let enc = ntlm_field(auth, 52)?
+        if enc.len() != 16 { fail Bad { what: "ntlm session key" } }
+        let rc = Rc4.new(base)
+        session = rc.apply(enc)
+    } else { session.push_bytes(base) }
+    if ntlm_wants_mic(nt[44..])? {
+        if auth.len() < 88 { fail Bad { what: "ntlm mic" } }
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(nego)
+        all.push_bytes(chal)
+        let from = all.len()
+        all.push_bytes(auth)
+        for i in 0..16u64 { all.set(from + 72 + i, 0) }
+        if !std.crypto.ct_eq(hmac_md5(session, all), auth[72..88]) { fail Denied { user } }
+    }
+    Session { key: move session, user, domain }
+}
+fn ntlm_wants_mic(av: [u8]) -> bool fails { Bad } {
+    let r = In.new(av)
+    while r.left() >= 4 {
+        let id = r.u16()?
+        let n = r.u16()?.to_u64()
+        if id == 0 { break }
+        if id == 6 && n == 4 { return r.u32()? & 2 != 0 }
+        r.skip(n)?
+    }
+    false
+}
+
+fn ntlm_authenticate(nego: [u8], chal: [u8], user: str, domain: str, password: str, random: [u8], unix_time: u64) -> (std.bytes.Bytes, std.bytes.Bytes) fails { Bad } {
+    if ntlm_kind(chal) != 2 || chal.len() < 48 { fail Bad { what: "ntlm challenge" } }
+    let info = ntlm_field(chal, 40)?
+    let flags = std.bytes.load_u32_le(chal, 20)
+    let stamp = (unix_time + 11_644_473_600) * 10_000_000
+    let av = std.bytes.Bytes.new()
+    let r = In.new(info)
+    while r.left() >= 4 {
+        let id = r.u16()?
+        let n = r.u16()?.to_u64()
+        if id == 0 { break }
+        let v = r.take(n)?
+        if id == 7 && n == 8 { stamp = std.bytes.load_u64_le(v, 0) }
+        if id != 6 {
+            av.push_u16_le(id)
+            av.push_u16_le(n.to_u16())
+            av.push_bytes(v)
+        }
+    }
+    av.push_bytes(b"\x06\x00\x04\x00\x02\x00\x00\x00")
+    av.push_u32_le(0)
+    let temp = std.bytes.Bytes.new()
+    temp.push_bytes(b"\x01\x01\x00\x00\x00\x00\x00\x00")
+    temp.push_u64_le(stamp)
+    temp.push_bytes(random[..8])
+    temp.push_u32_le(0)
+    temp.push_bytes(av)
+    temp.push_u32_le(0)
+    let key = ntowf(user, domain, password)
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(chal[24..32])
+    m.push_bytes(temp)
+    let proof = hmac_md5(key, m)
+    let base = hmac_md5(key, proof)
+    let session = std.bytes.Bytes.new()
+    session.push_bytes(random[8..24])
+    let nt = std.bytes.Bytes.new()
+    nt.push_bytes(proof)
+    nt.push_bytes(temp)
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(b"NTLMSSP\x00\x03\x00\x00\x00")
+    o.resize(88, 0)
+    o.put_u32_le(60, (flags & NTLM_FLAGS) | 0x40000000)
+    o.copy_from_slice(64, NTLM_VERSION, 0, 8)
+    put_field(mut o, 28, utf16(domain))
+    put_field(mut o, 36, utf16(user))
+    put_field(mut o, 44, b"")
+    put_field(mut o, 12, std.bytes.Bytes.zeroed(24))
+    put_field(mut o, 20, nt)
+    let rc = Rc4.new(base)
+    put_field(mut o, 52, rc.apply(session))
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(nego)
+    all.push_bytes(chal)
+    all.push_bytes(o)
+    o.copy_from_slice(72, hmac_md5(session, all), 0, 16)
+    (move o, move session)
+}
+
+// ---------------------------------------------------------------- DER
+
+fn der(tag: u8, body: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(body.len() + 6)
+    o.push_byte(tag)
+    if body.len() < 0x80 { o.push_byte(body.len().to_u8()) }
+    else if body.len() < 0x100 {
+        o.push_byte(0x81)
+        o.push_byte(body.len().to_u8())
+    } else {
+        o.push_byte(0x82)
+        o.push_u16_be(body.len().to_u16())
+    }
+    o.push_bytes(body)
+    o
+}
+fn der_len(mut r: In) -> u64 fails { Bad } {
+    let a = r.u8()?.to_u64()
+    if a < 0x80 { return a }
+    if a > 0x84 || a == 0x80 { fail Bad { what: "der length" } }
+    let n: u64 = 0
+    for _ in 0..a & 0x7f { n = (n << 8) | r.u8()?.to_u64() }
+    if n > r.left() { fail Bad { what: "der length" } }
+    n
+}
+/// The next element as its tag and the range of its contents.
+fn der_next(mut r: In) -> (u8, u64, u64) fails { Bad } {
+    let tag = r.u8()?
+    let n = der_len(mut r)?
+    let from = r.at
+    r.skip(n)?
+    (tag, from, from + n)
+}
+
+/// The whole length of the TSRequest at the start of `d`, or 0 when more bytes are needed.
+pub fn ts_len(d: [u8]) -> u64 fails { Bad } {
+    if d.len() < 2 { return 0 }
+    if d[0] != 0x30 { fail Bad { what: "TSRequest" } }
+    let a = d[1].to_u64()
+    if a < 0x80 { return if d.len() < a + 2 { 0 } else { a + 2 } }
+    let k = a & 0x7f
+    if k == 0 || k > 3 { fail Bad { what: "TSRequest length" } }
+    if d.len() < 2 + k { return 0 }
+    let n: u64 = 0
+    for i in 0..k { n = (n << 8) | d[2 + i].to_u64() }
+    if n > 1 << 20 { fail Bad { what: "TSRequest length" } }
+    if d.len() < n + 2 + k { 0 } else { n + 2 + k }
+}
+
+struct Ts {
+    version: u32 = 6
+    token: Option<Vec<u8>> = .None
+    auth: Option<Vec<u8>> = .None
+    key: Option<Vec<u8>> = .None
+    error: u32 = 0
+    nonce: Option<Vec<u8>> = .None
+}
+fn Ts.parse(d: [u8]) -> Ts fails { Bad } {
+    let t = Ts {}
+    let r = In.new(d)
+    if r.u8()? != 0x30 { fail Bad { what: "TSRequest" } }
+    let _ = der_len(mut r)?
+    while r.left() > 0 {
+        let (tag, from, to) = der_next(mut r)?
+        let b = In.new(d[from..to])
+        let (_, f, e) = der_next(mut b)?
+        let v = b.d[f..e]
+        match tag {
+            0xa0 => { t.version = if v.len() == 1 { v[0].to_u32() } else { 0 } }
+            0xa1 => {
+                // SEQUENCE OF SEQUENCE { [0] OCTET STRING }
+                let q = In.new(v)
+                let (_, f1, e1) = der_next(mut q)?
+                let q1 = In.new(v[f1..e1])
+                let (_, f2, e2) = der_next(mut q1)?
+                let q2 = In.new(q1.d[f2..e2])
+                let (_, f3, e3) = der_next(mut q2)?
+                t.token = .Some(q2.d[f3..e3].to_vec())
+            }
+            0xa2 => t.auth = .Some(v.to_vec())
+            0xa3 => t.key = .Some(v.to_vec())
+            0xa4 => {
+                for x in v { t.error = (t.error << 8) | x.to_u32() }
+            }
+            0xa5 => t.nonce = .Some(v.to_vec())
+            _ => {}
+        }
+    }
+    t
+}
+fn Ts.push(t: Ts, mut o: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\xa0\x03\x02\x01")
+    b.push_byte(t.version.to_u8())
+    if t.token is .Some(v) { b.push_bytes(der(0xa1, der(0x30, der(0x30, der(0xa0, der(0x04, v)))))) }
+    if t.auth is .Some(v) { b.push_bytes(der(0xa2, der(0x04, v))) }
+    if t.key is .Some(v) { b.push_bytes(der(0xa3, der(0x04, v))) }
+    if t.error != 0 {
+        // An NTSTATUS travels as a signed 32-bit INTEGER; clients reject the five-byte form.
+        b.push_bytes(b"\xa4\x06\x02\x04")
+        b.push_u32_be(t.error)
+    }
+    if t.nonce is .Some(v) { b.push_bytes(der(0xa5, der(0x04, v))) }
+    o.push_bytes(der(0x30, b))
+}
+
+// ---------------------------------------------------------------- CredSSP
+
+/// The client did not prove it knows the password.
+@derive(Show)
+pub struct Denied { pub user: str }
+
+const NTLM_OID: [u8; 12] = b"\x06\x0a\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a"
+
+fn binding(version: u32, server: bool, nonce: [u8], key: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if version < 5 {
+        b.push_bytes(key)
+        if server { b.set(0, b.byte(0).wrapping_add(1)) }
+        return b
+    }
+    b.push_str(if server { "CredSSP Server-To-Client Binding Hash\0" } else { "CredSSP Client-To-Server Binding Hash\0" })
+    b.push_bytes(nonce)
+    b.push_bytes(key)
+    let h = std.crypto.sha256(b)
+    b.clear()
+    b.push_bytes(h)
+    b
+}
+
+/// The server half of CredSSP. Feed it whole TSRequests until [[NlaServer.step]] says `true`.
+pub struct NlaServer {
+    pub user: str
+    priv want: str
+    priv password: str
+    priv host: str
+    priv pubkey: Vec<u8>
+    priv challenge: std.bytes.Bytes
+    priv nego: Vec<u8>
+    priv spnego: bool
+    priv mechs: Vec<u8>
+    priv version: u32
+    priv rx: Option<Sealer>
+    priv tx: Option<Sealer>
+    priv bound: bool
+}
+pub fn NlaServer.new(user: str, password: str, host: str, pubkey: [u8]) -> NlaServer {
+    NlaServer {
+        user: "", want: user.clone(), password: password.clone(), host: host.clone(), pubkey: pubkey.to_vec()
+        challenge: std.bytes.Bytes.new(), nego: [], spnego: false, mechs: [], version: 6
+        rx: .None, tx: .None, bound: false
+    }
+}
+
+/// `random` supplies at least 8 fresh bytes. True once the client is authenticated.
+pub fn NlaServer.step(mut n: NlaServer, msg: [u8], random: [u8], unix_time: u64, mut o: std.bytes.Bytes) -> bool fails { Bad, Denied } {
+    let t = Ts.parse(msg)?
+    let reply = Ts { version: 6 }
+    n.version = std.num.min(t.version, 6)
+    if n.bound {
+        if t.auth is .Some(sealed) {
+            // The delegated credentials are not needed: the console has no login of its own.
+            if n.rx is .Some(_) {
+                let rx = std.mem.replace(mut n.rx, .None)
+                if move rx is .Some(s) { let _ = s.open(sealed)? }
+            }
+            return true
+        }
+        fail Bad { what: "credssp credentials" }
+    }
+    if t.token is .Some(tok) {
+        let raw = n.unwrap(tok)?
+        match ntlm_kind(raw) {
+            1 => {
+                n.nego = raw.clone()
+                n.challenge = ntlm_challenge(std.bytes.load_u32_le(raw, 12), random, n.host, unix_time)
+                let c = n.challenge.view_of().to_vec()
+                reply.token = .Some(n.wrap(c, false))
+                reply.push(mut o)
+                return false
+            }
+            3 => {
+                if n.challenge.is_empty() { fail Bad { what: "ntlm order" } }
+                let r = try { ntlm_verify(n.nego, n.challenge, raw, n.password, n.want)? } catch {
+                    Denied { user } => {
+                        let e = Ts { version: 6, error: 0xc000006d }
+                        e.push(mut o)
+                        fail Denied { user }
+                    }
+                    Bad { what } => { fail Bad { what } }
+                }
+                n.user = r.user.clone()
+                n.rx = .Some(Sealer.new(r.key, true))
+                n.tx = .Some(Sealer.new(r.key, false))
+                if n.spnego {
+                    reply.token = .Some(n.finish_token(r.key))
+                }
+            }
+            _ => {
+                // Another mechanism (usually Kerberos) went first; ask for NTLM instead.
+                reply.token = .Some(n.wrap([], true))
+                reply.push(mut o)
+                return false
+            }
+        }
+    }
+    if t.key is .Some(sealed) {
+        let nonce: Vec<u8> = t.nonce.clone() ?? []
+        let rx = std.mem.replace(mut n.rx, .None)
+        let tx = std.mem.replace(mut n.tx, .None)
+        if move rx is .Some(s) {
+            let got = s.open(sealed)?
+            if !std.crypto.ct_eq(got, binding(n.version, false, nonce, n.pubkey)) {
+                // The client saw another certificate: someone is in the middle.
+                fail Denied { user: n.user.clone() }
+            }
+            n.rx = .Some(move s)
+        } else { fail Bad { what: "credssp order" } }
+        if move tx is .Some(s) {
+            let b = binding(n.version, true, nonce, n.pubkey)
+            reply.key = .Some(s.seal(b).into_vec())
+            n.tx = .Some(move s)
+        }
+        n.bound = true
+    }
+    reply.push(mut o)
+    false
+}
+
+/// Finds the NTLM message inside a raw or SPNEGO token. Empty when there is none.
+priv fn NlaServer.unwrap(mut n: NlaServer, tok: [u8]) -> Vec<u8> fails { Bad } {
+    if ntlm_kind(tok) != 0 { return tok.to_vec() }
+    if tok.len() == 0 || (tok[0] != 0x60 && tok[0] != 0xa1) { fail Bad { what: "credssp token" } }
+    n.spnego = true
+    if tok[0] == 0x60 {
+        // [APPLICATION 0] { OID, [0] SEQUENCE { [0] mechTypes, ... } }. The MIC covers mechTypes.
+        let r = In.new(tok)
+        r.skip(1)?
+        let _ = der_len(mut r)?
+        let _ = der_next(mut r)?
+        let (_, a, b) = der_next(mut r)?
+        let q = In.new(tok[a..b])
+        let (_, c, d) = der_next(mut q)?
+        let s = In.new(q.d[c..d])
+        let (tag, e, f) = der_next(mut s)?
+        if tag == 0xa0 { n.mechs = s.d[e..f].to_vec() }
+    }
+    let at = tok.find(0, tok.len(), b"NTLMSSP\x00")
+    if at == tok.len() { return [] }
+    // Step back over the OCTET STRING header to learn the token's exact length.
+    let end = tok.len()
+    for back in [2u64, 3u64, 4u64] {
+        if at >= back && tok[at - back] == 0x04 {
+            let r = In.new(tok)
+            r.at = at - back + 1
+            let len = der_len(mut r)?
+            if r.at == at {
+                end = at + len
+                break
+            }
+        }
+    }
+    tok[at..end].to_vec()
+}
+priv fn NlaServer.wrap(n: NlaServer, tok: [u8], pick: bool) -> Vec<u8> {
+    if !n.spnego { return tok.to_vec() }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\xa0\x03\x0a\x01\x01")
+    b.push_bytes(der(0xa1, NTLM_OID))
+    if !pick { b.push_bytes(der(0xa2, der(0x04, tok))) }
+    der(0xa1, der(0x30, b)).into_vec()
+}
+/// SPNEGO's closing token: accept-completed plus a MIC over the mechanism list. The MIC uses its
+/// own cipher state, which NTLM resets before the first sealed message.
+priv fn NlaServer.finish_token(n: NlaServer, key: [u8]) -> Vec<u8> {
+    let s = Sealer.new(key, false)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\xa0\x03\x0a\x01\x00")
+    if n.mechs.len() > 0 { b.push_bytes(der(0xa3, der(0x04, s.tag(n.mechs)))) }
+    der(0xa1, der(0x30, b)).into_vec()
+}
+
+/// The client half of CredSSP.
+pub struct NlaClient {
+    priv user: str
+    priv domain: str
+    priv password: str
+    priv pubkey: Vec<u8>
+    priv nego: std.bytes.Bytes
+    priv nonce: Vec<u8>
+    priv random: Vec<u8>
+    priv rx: Option<Sealer>
+    priv tx: Option<Sealer>
+    priv version: u32
+}
+/// `random` supplies 56 fresh bytes. The first TSRequest is appended to `o`.
+pub fn NlaClient.start(user: str, domain: str, password: str, pubkey: [u8], random: [u8], mut o: std.bytes.Bytes) -> NlaClient {
+    let g = std.bytes.Bytes.new()
+    g.push_bytes(b"NTLMSSP\x00\x01\x00\x00\x00")
+    g.push_u32_le(NTLM_FLAGS)
+    g.resize(32, 0)
+    g.push_bytes(NTLM_VERSION)
+    let t = Ts { version: 6, token: .Some(g.view_of().to_vec()) }
+    t.push(mut o)
+    NlaClient {
+        user: user.clone(), domain: domain.clone(), password: password.clone(), pubkey: pubkey.to_vec()
+        nego: move g, nonce: random[0..32].to_vec(), random: random[32..56].to_vec()
+        rx: .None, tx: .None, version: 6
+    }
+}
+/// True once the credentials were sent and the server may be spoken to.
+pub fn NlaClient.step(mut n: NlaClient, msg: [u8], unix_time: u64, mut o: std.bytes.Bytes) -> bool fails { Bad, Denied } {
+    let t = Ts.parse(msg)?
+    if t.error != 0 { fail Denied { user: n.user.clone() } }
+    n.version = std.num.min(t.version, 6)
+    if t.key is .Some(sealed) {
+        let rx = std.mem.replace(mut n.rx, .None)
+        let tx = std.mem.replace(mut n.tx, .None)
+        if move rx is .Some(s) {
+            let got = s.open(sealed)?
+            if !std.crypto.ct_eq(got, binding(n.version, true, n.nonce, n.pubkey)) { fail Bad { what: "server key binding" } }
+        } else { fail Bad { what: "credssp order" } }
+        let c = std.bytes.Bytes.new()
+        c.push_bytes(der(0xa0, der(0x04, utf16(n.domain))))
+        c.push_bytes(der(0xa1, der(0x04, utf16(n.user))))
+        c.push_bytes(der(0xa2, der(0x04, utf16(n.password))))
+        let creds = std.bytes.Bytes.new()
+        creds.push_bytes(b"\xa0\x03\x02\x01\x01")
+        creds.push_bytes(der(0xa1, der(0x04, der(0x30, c))))
+        if move tx is .Some(s) {
+            let q = Ts { version: 6, auth: .Some(s.seal(der(0x30, creds)).into_vec()) }
+            q.push(mut o)
+        }
+        return true
+    }
+    let tok: Vec<u8> = t.token.clone() ?? []
+    let (auth, session) = ntlm_authenticate(n.nego, tok, n.user, n.domain, n.password, n.random, unix_time)?
+    let tx = Sealer.new(session, true)
+    n.rx = .Some(Sealer.new(session, false))
+    let q = Ts { version: 6, token: .Some(auth.into_vec()) }
+    q.key = .Some(tx.seal(binding(n.version, false, n.nonce, n.pubkey)).into_vec())
+    if n.version >= 5 { q.nonce = .Some(n.nonce.clone()) }
+    n.tx = .Some(move tx)
+    q.push(mut o)
+    false
+}
+
+fn hex(d: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in d { b.push_hex(x.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(b)
+}
+
+test "MD4 and HMAC-MD5 match their RFC vectors" {
+    assert hex(md4(b"")) == "31d6cfe0d16ae931b73c59d7e0c089c0"
+    assert hex(md4(b"message digest")) == "d9130a8164549fe818874806e1c7014b"
+    assert hex(hmac_md5(b"Jefe", b"what do ya want for nothing?")) == "750c783e6ab0b503eaa86e310a5db738"
+}
+test "RC4 matches a known vector" {
+    let c = Rc4.new(b"Key")
+    assert hex(c.apply(b"Plaintext")) == "bbf316e8d940af0ad3"
+}
+test "NTOWFv2 matches the MS-NLMP example" {
+    assert hex(ntowf("User", "Domain", "Password")) == "0c868a403bfd7a93a3001ef22ef02e3f"
+}
+
+fn nla_round(password: str) -> bool fails { Bad, Denied } {
+    let key = b"a pretend public key"
+    let rnd: Vec<u8> = Vec.filled(56, 7)
+    let a = std.bytes.Bytes.new()
+    let c = NlaClient.start("Alice", "", password, key, rnd, mut a)
+    let s = NlaServer.new("alice", "s3cret", "HOST", key)
+    let b = std.bytes.Bytes.new()
+    if s.step(a, rnd, 1_700_000_000, mut b)? { return false }
+    a.clear()
+    if c.step(b, 1_700_000_000, mut a)? { return false }
+    b.clear()
+    if s.step(a, rnd, 1_700_000_000, mut b)? { return false }
+    a.clear()
+    if !c.step(b, 1_700_000_000, mut a)? { return false }
+    b.clear()
+    s.step(a, rnd, 1_700_000_000, mut b)?
+}
+test "CredSSP accepts the right password and refuses the wrong one" {
+    assert nla_round("s3cret")?
+    assert (try { nla_round("wrong")? } catch { Denied { .. } => true, Bad { .. } => false })
+}

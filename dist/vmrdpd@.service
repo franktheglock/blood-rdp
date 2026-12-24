@@ -1,0 +1,27 @@
+# Started by the first connection and gone again shortly after the last one, so a machine
+# nobody is looking at costs nothing.
+[Unit]
+Description=RDP console of virtual machine %i
+Requires=vmrdpd@%i.socket
+
+[Service]
+Type=exec
+# VMRDPD_ARGS, for example: --qmp /run/qemu-server/101.qmp --user admin --password-file ${CREDENTIALS_DIRECTORY}/password
+EnvironmentFile=/etc/vmrdpd/%i.env
+LoadCredential=password:/etc/vmrdpd/%i.password
+ExecStart=/usr/local/bin/vmrdpd --password-file ${CREDENTIALS_DIRECTORY}/password $VMRDPD_ARGS
+StateDirectory=vmrdpd
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native

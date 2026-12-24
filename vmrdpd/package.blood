@@ -1,0 +1,10 @@
+/// `vmrdpd`: serves a QEMU virtual machine's console over RDP.
+Package {
+    name: "vmrdpd"
+    src: "."
+    entry: "vmrdpd.main"
+    deps: [
+        Dep { name: "native", allow_ffi: true }
+        Dep { name: "rdp" }
+    ]
+}

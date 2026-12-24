@@ -1,0 +1,646 @@
+/// One QEMU virtual machine as seen through its D-Bus display: screen, pointer, input, sound
+/// and clipboard.
+namespace vmrdpd
+
+const ROOT: str = "/org/qemu/Display1"
+const TEXT_MIME: str = "text/plain;charset=utf-8"
+
+/// Where to find QEMU.
+pub enum Target {
+    /// `-display dbus,p2p=yes`, reached through its QMP socket.
+    Qmp { path: str }
+    /// `-display dbus,addr=...` or libvirt's per-VM bus.
+    BusAddr { address: str }
+}
+
+pub enum VmEvent {
+    /// The guest copied text.
+    ClipOffer
+    ClipCleared
+    /// The guest is pasting and wants our text. Answer with [[Vm.clip_give]].
+    ClipWanted
+    ClipText { text: str }
+    /// The guest's copied text names files; they are in [[Vm.guest_files]].
+    ClipFiles
+    /// The answer to [[Vm.read_file]].
+    FileRange { stream: u32, ok: bool, data: std.bytes.Bytes }
+}
+
+pub struct Cursor {
+    pub w: u64
+    pub h: u64
+    pub hx: u64
+    pub hy: u64
+    pub px: std.bytes.Bytes
+}
+
+@derive(Copy, Eq)
+enum Wait { Leds, Absolute, Clip }
+
+pub struct Vm {
+    main: Bus
+    display: Option<Bus>
+    agent: Option<Agent>
+    qmp: str
+    disc: Option<Disc>
+    discs: u64
+    audio: Option<Bus>
+    console: str
+    waits: Map<u32, Wait>
+    pub frame: rdp.Frame
+    /// A picture has arrived since [[Vm.open]].
+    pub live: bool
+    /// The guest changed its resolution since the session last looked.
+    pub resized: bool
+    map: u64
+    map_off: u64
+    map_stride: u64
+    format: u32
+    scratch: Vec<u8>
+    pub cursor: Option<Cursor>
+    pub cursor_changed: bool
+    pub cursor_on: bool
+    pub guest_x: i32
+    pub guest_y: i32
+    pub absolute: bool
+    pub leds: Option<u32>
+    want_leds: Option<u32>
+    pub sound: Option<rdp.AudioFormat>
+    pub sound_changed: bool
+    pub pcm: std.bytes.Bytes
+    stream: u64
+    clip_serial: u32
+    clip_ask: Option<Msg>
+    pub events: Vec<VmEvent>
+    keys: Vec<bool>
+    buttons: u32
+}
+
+fn connect_bus(t: Target) -> Bus needs { native.Sys } fails { QmpError, BusGone, native.NativeError } {
+    match t {
+        .Qmp { path } => {
+            let q = Qmp.open(path)?
+            let (ours, theirs) = native.socketpair()?
+            let r = try {
+                let _ = q.run_fd("{\"execute\":\"getfd\",\"arguments\":{\"fdname\":\"vmrdpd\"}}", theirs)?
+                q.run("{\"execute\":\"add_client\",\"arguments\":{\"protocol\":\"@dbus-display\",\"fdname\":\"vmrdpd\"}}")?
+            }
+            native.Sys.close(theirs)
+            q.close()
+            if r is .Err(e) {
+                native.Sys.close(ours)
+                fail QmpError { why: "QEMU refused the display client (start it with -display dbus,p2p=yes): ${e.why}" }
+            }
+            native.Sys.nonblock(ours)
+            Bus.client(ours, "")
+        }
+        .BusAddr { address } => {
+            let path = ""
+            for part in address.split(",") {
+                if part.starts_with("unix:path=") { path = part[10..] }
+                if part.starts_with("unix:abstract=") { path = "@${part[14..]}" }
+            }
+            if path.is_empty() { fail BusGone { why: "unsupported bus address: $address" } }
+            let fd = native.Sys.unix_connect(native.cstr(path))
+            if fd < 0 { fail BusGone { why: "cannot connect to $address: errno ${0 - fd}" } }
+            native.Sys.nonblock(fd)
+            let b = Bus.client(fd, "org.freedesktop.DBus")
+            let _ = b.call("/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", Body.new(), 0)
+            // A bus delivers only the signals one asks for.
+            let rule = Body.new()
+            rule.str("type='signal',sender='org.qemu'")
+            let _ = b.call("/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", rule, 1)
+            b.dest = "org.qemu"
+            b
+        }
+    }
+}
+
+/// Connects to QEMU and subscribes to console number `console`.
+///
+/// `qmp` allows plugging in discs and `agent` copying files out; either may be empty.
+pub fn Vm.open(t: Target, console: u32, qmp: str, agent: str) -> Vm needs { native.Sys } fails { QmpError, BusGone, native.NativeError, rdp.Bad } {
+    let main = connect_bus(t)?
+    // Messages queued before BEGIN would break the handshake, so finish it first.
+    let hello = std.mem.replace(mut main.tx, std.bytes.Bytes.new())
+    let cut = hello.view_of().find(0, hello.len(), b"\r\n") + 2
+    main.tx.push_bytes(hello.view_range(0, cut))
+    hello.consume(cut)
+    finish_auth(mut main)?
+    main.tx.push_bytes(hello)
+    let v = Vm {
+        main: move main, display: .None, agent: if agent.is_empty() { .None } else { .Some(Agent.new(agent)) }, qmp: qmp.clone(), disc: .None, discs: 0, audio: .None, console: "$ROOT/Console_$console", waits: Map.new()
+        frame: rdp.Frame.new(1024, 768), live: false, resized: false
+        map: 0, map_off: 0, map_stride: 0, format: 0, scratch: []
+        cursor: .None, cursor_changed: false, cursor_on: true, guest_x: -1, guest_y: -1
+        absolute: true, leds: .None, want_leds: .None
+        sound: .None, sound_changed: false, pcm: std.bytes.Bytes.new(), stream: 0
+        clip_serial: 0, clip_ask: .None, events: [], keys: Vec.filled(256, false), buttons: 0
+    }
+    v.display = .Some(v.listen(v.console.clone(), "org.qemu.Display1.Console", "RegisterListener")?)
+    // Machines without `-audiodev dbus` have no such object; the error reply is harmless, but the
+    // descriptor would dangle, so a failed audio connection is dropped when it closes.
+    v.audio = .Some(v.listen("$ROOT/Audio", "org.qemu.Display1.Audio", "RegisterOutListener")?)
+    let _ = v.main.call("$ROOT/Clipboard", "org.qemu.Display1.Clipboard", "Register", Body.new(), 0)
+    v.ask_property("org.qemu.Display1.Mouse", "IsAbsolute", .Absolute)
+    v.ask_property("org.qemu.Display1.Keyboard", "Modifiers", .Leds)
+    v.main.flush()?
+    v
+}
+fn finish_auth(mut b: Bus) needs { native.Sys } fails { BusGone, rdp.Bad } {
+    let until = native.Sys.now_us() + 5_000_000
+    while !(b.auth is .Done) {
+        b.flush()?
+        let ev: [u8; 1] = [1]
+        let _ = native.Sys.poll([b.fd], mut ev, 100)
+        if ev[0] != 0 { b.fill()? }
+        let _ = b.next()?
+        if native.Sys.now_us() > until { fail BusGone { why: "authentication timed out" } }
+    }
+    b.flush()?
+}
+priv fn Vm.listen(mut v: Vm, path: str, iface: str, member: str) -> Bus needs { native.Sys } fails { BusGone, native.NativeError } {
+    let (ours, theirs) = native.socketpair()?
+    native.Sys.nonblock(ours)
+    let sent = try v.main.call_fd(path, iface, member, theirs)
+    native.Sys.close(theirs)
+    if sent is .Err(e) {
+        native.Sys.close(ours)
+        fail e
+    }
+    let b = Bus.client(ours, "")
+    // QEMU blocks its main loop until this connection authenticates, so do not wait to be polled.
+    b.flush()?
+    b
+}
+priv fn Vm.ask_property(mut v: Vm, iface: str, name: str, w: Wait) {
+    let b = Body.new()
+    b.str(iface)
+    b.str(name)
+    let id = v.main.call(v.console, "org.freedesktop.DBus.Properties", "Get", b, 0)
+    v.waits.insert(id, w)
+}
+
+pub fn Vm.close(mut v: Vm) needs { native.Sys } {
+    v.release_all()
+    let _ = try v.main.flush()
+    if v.display is .Some(_) {
+        let d = std.mem.replace(mut v.display, .None)
+        if move d is .Some(b) { b.close() }
+    }
+    let a = std.mem.replace(mut v.audio, .None)
+    if move a is .Some(b) { b.close() }
+    let g = std.mem.replace(mut v.agent, .None)
+    if move g is .Some(x) { x.close() }
+    v.eject()
+    v.main.close()
+    v.unmap()
+}
+priv fn Vm.unmap(mut v: Vm) needs { native.Sys } {
+    if v.map != 0 { native.Sys.map_close(v.map) }
+    v.map = 0
+}
+
+/// The descriptors to poll: main, display, audio, guest agent. Missing ones are -1.
+pub fn Vm.fds(v: Vm) -> [i32; 4] {
+    let d: i32 = if v.display is .Some(b) { b.fd } else { -1 }
+    let a: i32 = if v.audio is .Some(b) { b.fd } else { -1 }
+    let g: i32 = if v.agent is .Some(x) { x.fd } else { -1 }
+    [v.main.fd, d, a, g]
+}
+pub fn Vm.wants_write(v: Vm) -> bool { v.main.wants_write() }
+/// When the guest agent needs attention even without traffic, or the far future.
+pub fn Vm.due(v: Vm) -> i64 { if v.agent is .Some(x) { x.due } else { std.i64.MAX } }
+
+/// Moves data for the connections `ready` names. Fails when QEMU goes away.
+pub fn Vm.pump(mut v: Vm, ready: [bool; 4]) needs { native.Sys } fails { BusGone, rdp.Bad } {
+    if ready[0] { v.main.fill()? }
+    while v.main.next()? is .Some(m) { v.on_main(move m)? }
+    v.main.flush()?
+    if ready[1] {
+        let slot = std.mem.replace(mut v.display, .None)
+        if move slot is .Some(b) {
+            b.fill()?
+            while b.next()? is .Some(m) { v.on_display(mut b, m)? }
+            b.flush()?
+            v.display = .Some(move b)
+        }
+    }
+    if ready[2] {
+        let slot = std.mem.replace(mut v.audio, .None)
+        if move slot is .Some(b) {
+            let ok = try {
+                b.fill()?
+                while b.next()? is .Some(m) { v.on_audio(mut b, m)? }
+                b.flush()?
+                true
+            } catch { BusGone { .. } => false, rdp.Bad { .. } => false }
+            if ok { v.audio = .Some(move b) } else { b.close() }
+        }
+    }
+    let now = native.Sys.now_us()
+    if ready[3] || now >= v.due() { v.with_agent("", now, .None) }
+}
+
+/// Runs one agent step: a probe of `text`, a read, or just its pending input.
+priv fn Vm.with_agent(mut v: Vm, text: str, now: i64, read: Option<(u32, u64, u64, u64)>) needs { native.Sys } {
+    let slot = std.mem.replace(mut v.agent, .None)
+    if move slot is .Some(a) {
+        if read is .Some(r) { a.read(r.0, r.1, r.2, r.3, now) }
+        else if !text.is_empty() { a.probe(text, now) }
+        else { a.pump(true, now) }
+        let ev = std.mem.replace(mut a.events, [])
+        for e in move ev {
+            match move e {
+                .Files => v.events.push(.ClipFiles)
+                .Range { stream, ok, data } => v.events.push(.FileRange { stream, ok, data: move data })
+            }
+        }
+        v.agent = .Some(move a)
+    }
+}
+pub fn Vm.has_agent(v: Vm) -> bool { v.agent is .Some(_) }
+/// Checks whether text the guest copied names files. `ClipFiles` follows if it does.
+pub fn Vm.probe_files(mut v: Vm, text: str) needs { native.Sys } { v.with_agent(text, native.Sys.now_us(), .None) }
+/// The files behind the last `ClipFiles`.
+pub fn Vm.guest_files(v: Vm) -> Vec<rdp.ClipFile> {
+    let out: Vec<rdp.ClipFile> = []
+    if v.agent is .Some(a) { for f in a.files { out.push(f.file.clone()) } }
+    out
+}
+pub fn Vm.read_file(mut v: Vm, stream: u32, index: u64, offset: u64, count: u64) needs { native.Sys } {
+    v.with_agent("", native.Sys.now_us(), .Some((stream, index, offset, count)))
+}
+
+pub fn Vm.can_insert(v: Vm) -> bool { !v.qmp.is_empty() }
+/// Shows the guest a CD holding the image behind `fd`, replacing the previous one.
+pub fn Vm.insert(mut v: Vm, fd: i32) needs { native.Sys } fails { QmpError } {
+    v.eject()
+    v.discs += 1
+    v.disc = .Some(Disc.insert(v.qmp, v.discs, fd)?)
+}
+pub fn Vm.eject(mut v: Vm) needs { native.Sys } {
+    let d = std.mem.replace(mut v.disc, .None)
+    if move d is .Some(x) { x.eject() }
+}
+
+/// Answers the property queries GDBus makes. True when `m` was one of them.
+fn answer_props(mut b: Bus, m: Msg, ours: [str]) -> bool {
+    if m.iface != "org.freedesktop.DBus.Properties" { return false }
+    let o = Body.new()
+    if m.member == "GetAll" { o.props("Interfaces", ours) }
+    else if m.member == "Get" { o.variant_strs(ours) }
+    b.reply(m, o)
+    true
+}
+
+// ---------------------------------------------------------------- display
+
+priv fn Vm.on_display(mut v: Vm, mut b: Bus, m: Msg) needs { native.Sys } fails { rdp.Bad } {
+    if !(m.kind is .Call) { return }
+    if answer_props(mut b, m, ["org.qemu.Display1.Listener.Unix.Map"]) { return }
+    let r = rdp.In.new(m.body)
+    let known = true
+    match m.member {
+        "ScanoutMap" => {
+            r.skip(4)?
+            v.map_off = arg_u32(mut r)?.to_u64()
+            let w = arg_u32(mut r)?.to_u64()
+            let h = arg_u32(mut r)?.to_u64()
+            v.map_stride = arg_u32(mut r)?.to_u64()
+            v.format = arg_u32(mut r)?
+            v.unmap()
+            v.set_size(w, h)?
+            if m.fds.len() == 1 { v.map = native.Sys.map_open(m.fds[0], v.map_off + v.map_stride * h) }
+            v.pull(rdp.Rect { x0: 0, y0: 0, x1: w, y1: h })?
+            v.live = true
+        }
+        "UpdateMap" => v.pull(v.clip_rect(mut r)?)?
+        "Scanout" => {
+            let w = arg_u32(mut r)?.to_u64()
+            let h = arg_u32(mut r)?.to_u64()
+            let stride = arg_u32(mut r)?.to_u64()
+            v.format = arg_u32(mut r)?
+            let (from, to) = arg_bytes(mut r)?
+            v.unmap()
+            v.set_size(w, h)?
+            v.put(rdp.Rect { x0: 0, y0: 0, x1: w, y1: h }, m.body.view_range(from, to), stride)?
+            v.live = true
+        }
+        "Update" => {
+            let q = v.clip_rect(mut r)?
+            let stride = arg_u32(mut r)?.to_u64()
+            v.format = arg_u32(mut r)?
+            let (from, to) = arg_bytes(mut r)?
+            v.put(q, m.body.view_range(from, to), stride)?
+        }
+        "Disable" => {
+            let w = v.frame.w
+            let black: Vec<u8> = Vec.zeroed_u8(w * 4)
+            for y in 0..v.frame.h { v.frame.write(rdp.Rect { x0: 0, y0: y, x1: w, y1: y + 1 }, black, w * 4) }
+        }
+        "MouseSet" => {
+            v.guest_x = arg_i32(mut r)?
+            v.guest_y = arg_i32(mut r)?
+            let on = arg_i32(mut r)? != 0
+            if on != v.cursor_on { v.cursor_changed = true }
+            v.cursor_on = on
+        }
+        "CursorDefine" => {
+            let w = arg_i32(mut r)?
+            let h = arg_i32(mut r)?
+            let hx = arg_i32(mut r)?
+            let hy = arg_i32(mut r)?
+            let (from, to) = arg_bytes(mut r)?
+            if w > 0 && h > 0 && w <= 384 && h <= 384 && to - from >= (w * h * 4).to_u64() {
+                let px = std.bytes.Bytes.new()
+                px.push_bytes(m.body.view_range(from, to))
+                let c = Cursor { w: w.to_u64(), h: h.to_u64(), hx: std.num.clamp(hx, 0, w - 1).to_u64(), hy: std.num.clamp(hy, 0, h - 1).to_u64(), px: move px }
+                v.cursor = .Some(move c)
+                v.cursor_changed = true
+            }
+        }
+        _ => known = false
+    }
+    for f in m.fds { native.Sys.close(f) }
+    if known { b.reply(m, Body.new()) } else { b.reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod") }
+}
+
+priv fn Vm.set_size(mut v: Vm, w: u64, h: u64) fails { rdp.Bad } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 { fail rdp.Bad { what: "scanout size" } }
+    if w == v.frame.w && h == v.frame.h { return }
+    v.frame = rdp.Frame.new(w, h)
+    v.resized = true
+}
+priv fn Vm.clip_rect(v: Vm, mut r: rdp.In) -> rdp.Rect fails { rdp.Bad } {
+    let x = arg_i32(mut r)?
+    let y = arg_i32(mut r)?
+    let w = arg_i32(mut r)?
+    let h = arg_i32(mut r)?
+    if x < 0 || y < 0 || w < 0 || h < 0 { fail rdp.Bad { what: "update rectangle" } }
+    let x0 = std.num.min(x.to_u64(), v.frame.w)
+    let y0 = std.num.min(y.to_u64(), v.frame.h)
+    rdp.Rect { x0, y0, x1: std.num.min(x0 + w.to_u64(), v.frame.w), y1: std.num.min(y0 + h.to_u64(), v.frame.h) }
+}
+fn format_bytes(f: u32) -> u64 { (f >> 24).to_u64() / 8 }
+
+/// Copies `r` out of the shared framebuffer, a band of rows at a time so it stays in cache.
+priv fn Vm.pull(mut v: Vm, r: rdp.Rect) needs { native.Sys } fails { rdp.Bad } {
+    if v.map == 0 || r.area() == 0 { return }
+    let bpp = format_bytes(v.format)
+    let row = (r.x1 - r.x0) * bpp
+    if v.scratch.len() < row * 64 { v.scratch.resize_u8(row * 64, 0) }
+    let y = r.y0
+    while y < r.y1 {
+        let n = std.num.min(r.y1 - y, 64)
+        let off = v.map_off + y * v.map_stride + r.x0 * bpp
+        let rc = native.Sys.map_rect(v.map, off, v.map_stride.to_u32(), row.to_u32(), n.to_u32(), mut v.scratch.view_of_mut(), 0, row.to_u32())
+        if rc < 0 { return }
+        let band = std.mem.replace(mut v.scratch, [])
+        let done = try v.put(rdp.Rect { x0: r.x0, y0: y, x1: r.x1, y1: y + n }, band, row)
+        v.scratch = move band
+        if done is .Err(e) { fail e }
+        y += n
+    }
+}
+
+/// Stores a rectangle of guest pixels, converting them to BGRX when they are anything else.
+priv fn Vm.put(mut v: Vm, r: rdp.Rect, src: [u8], stride: u64) fails { rdp.Bad } {
+    if r.area() == 0 { return }
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    let bpp = format_bytes(v.format)
+    if bpp < 2 || bpp > 4 || stride * (h - 1) + w * bpp > src.len() { fail rdp.Bad { what: "framebuffer size" } }
+    if bpp == 4 && (v.format >> 16) & 0xff == 2 {
+        v.frame.write(r, src, stride)
+        return
+    }
+    let line: Vec<u8> = Vec.zeroed_u8(w * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * stride + x * bpp
+            let px: u32 = 0
+            if bpp == 2 {
+                let p = std.bytes.load_u16_le(src, at).to_u32()
+                let six = v.format & 0xf0 == 0x60
+                let b = (p & 31) * 255 / 31
+                let g = if six { ((p >> 5) & 63) * 255 / 63 } else { ((p >> 5) & 31) * 255 / 31 }
+                let e = ((p >> if six { 11 } else { 10 }) & 31) * 255 / 31
+                px = b | (g << 8) | (e << 16)
+            } else if bpp == 3 {
+                px = src[at].to_u32() | (src[at + 1].to_u32() << 8) | (src[at + 2].to_u32() << 16)
+            } else {
+                let p = std.bytes.load_u32_le(src, at)
+                // ABGR swaps red and blue; BGRA keeps its unused byte at the bottom.
+                px = if (v.format >> 16) & 0xff == 3 { ((p >> 16) & 0xff) | (p & 0xff00) | ((p & 0xff) << 16) } else { (p >> 8).swap_bytes() >> 8 }
+            }
+            line.put_u32_le(x * 4, px)
+        }
+        v.frame.write(rdp.Rect { x0: r.x0, y0: r.y0 + y, x1: r.x1, y1: r.y0 + y + 1 }, line, w * 4)
+    }
+}
+
+// ---------------------------------------------------------------- audio
+
+priv fn Vm.on_audio(mut v: Vm, mut b: Bus, m: Msg) fails { rdp.Bad } {
+    if !(m.kind is .Call) { return }
+    if answer_props(mut b, m, []) { return }
+    let r = rdp.In.new(m.body)
+    match m.member {
+        "Init" => {
+            v.stream = arg_u64(mut r)?
+            let bits = r.u8()?.to_u16()
+            let signed = arg_u32(mut r)? != 0
+            let float = arg_u32(mut r)? != 0
+            let rate = arg_u32(mut r)?
+            let channels = r.u8()?.to_u16()
+            if bits == 16 && signed && !float && channels > 0 {
+                let f = rdp.AudioFormat { tag: 1, channels, rate, bits }
+                if v.sound != .Some(f) {
+                    v.sound = .Some(f)
+                    v.sound_changed = true
+                }
+            }
+        }
+        "Write" => {
+            if arg_u64(mut r)? == v.stream {
+                let (from, to) = arg_bytes(mut r)?
+                // With nobody listening, keep at most a quarter of a second.
+                if v.pcm.len() > 48000 { v.pcm.clear() }
+                v.pcm.push_bytes(m.body.view_range(from, to))
+            }
+        }
+        _ => {}
+    }
+    b.reply(m, Body.new())
+}
+
+// ---------------------------------------------------------------- main connection
+
+priv fn Vm.on_main(mut v: Vm, move m: Msg) fails { rdp.Bad } {
+    let r = rdp.In.new(m.body)
+    if m.kind is .Return | .Error {
+        let w = v.waits.lookup(m.reply_to)
+        v.waits.remove(m.reply_to)
+        // A clipboard request can fail when the guest's copy vanished; the asker still waits.
+        if m.kind is .Error && w == .Some(.Clip) { v.events.push(.ClipText { text: "" }) }
+        if m.kind is .Error || w is .None { return }
+        match w ?? .Clip {
+            .Leds => {
+                let _ = arg_variant(mut r)?
+                v.leds = .Some(arg_u32(mut r)?)
+                v.sync_leds()
+            }
+            .Absolute => {
+                let _ = arg_variant(mut r)?
+                v.absolute = arg_u32(mut r)? != 0
+            }
+            .Clip => {
+                let mime = arg_str(mut r)?
+                let (from, to) = arg_bytes(mut r)?
+                if mime == TEXT_MIME { v.events.push(.ClipText { text: std.text.from_utf8_lossy(m.body.view_range(from, to)) }) }
+            }
+        }
+        return
+    }
+    if m.kind is .Signal {
+        if m.member == "PropertiesChanged" {
+            let iface = arg_str(mut r)?
+            let _ = arg_u32(mut r)?
+            r.at = (r.at + 7) / 8 * 8
+            // Only booleans and unsigned integers matter here; anything else ends the scan.
+            while r.left() > 8 {
+                r.at = (r.at + 7) / 8 * 8
+                let name = arg_str(mut r)?
+                let t = arg_variant(mut r)?
+                if t != 'u' && t != 'b' { break }
+                let x = arg_u32(mut r)?
+                if iface == "org.qemu.Display1.Mouse" && name == "IsAbsolute" { v.absolute = x != 0 }
+                if iface == "org.qemu.Display1.Keyboard" && name == "Modifiers" { v.leds = .Some(x) }
+                if r.left() < 16 { break }
+            }
+        }
+        return
+    }
+    if answer_props(mut v.main, m, []) { return }
+    if m.iface == "org.qemu.Display1.Clipboard" {
+        match m.member {
+            "Grab" => {
+                let sel = arg_u32(mut r)?
+                v.clip_serial = arg_u32(mut r)?
+                let mimes = arg_strs(mut r)?
+                if sel == 0 && mimes.contains(TEXT_MIME) { v.events.push(.ClipOffer) }
+            }
+            "Release" => {
+                if arg_u32(mut r)? == 0 { v.events.push(.ClipCleared) }
+            }
+            "Request" => {
+                // Answered later, once the RDP client has supplied its text.
+                v.events.push(.ClipWanted)
+                v.clip_ask = .Some(move m)
+                return
+            }
+            _ => {}
+        }
+        v.main.reply(m, Body.new())
+        return
+    }
+    v.main.reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod")
+}
+
+/// Tells the guest that the RDP client has text to paste.
+pub fn Vm.clip_grab(mut v: Vm) {
+    v.clip_serial += 1
+    let b = Body.new()
+    b.u32(0)
+    b.u32(v.clip_serial)
+    b.strs([TEXT_MIME])
+    let _ = v.main.call("$ROOT/Clipboard", "org.qemu.Display1.Clipboard", "Grab", b, 0)
+}
+/// Asks for the guest's copied text; it arrives as `ClipText`.
+pub fn Vm.clip_fetch(mut v: Vm) {
+    let b = Body.new()
+    b.u32(0)
+    b.strs([TEXT_MIME])
+    let id = v.main.call("$ROOT/Clipboard", "org.qemu.Display1.Clipboard", "Request", b, 0)
+    v.waits.insert(id, .Clip)
+}
+pub fn Vm.clip_give(mut v: Vm, text: str) {
+    let q = std.mem.replace(mut v.clip_ask, .None)
+    if move q is .Some(m) {
+        let b = Body.new()
+        b.str(TEXT_MIME)
+        b.bytes(text)
+        v.main.reply(m, b)
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+/// Asks the guest for a resolution. Guests with virtio-gpu, QXL or a display agent follow it.
+pub fn Vm.request_size(mut v: Vm, w: u32, h: u32) {
+    let b = Body.new()
+    b.u16((w * 254 / 960).to_u16())
+    b.u16((h * 254 / 960).to_u16())
+    b.i32(0)
+    b.i32(0)
+    b.u32(w)
+    b.u32(h)
+    let _ = v.main.call(v.console, "org.qemu.Display1.Console", "SetUIInfo", b, 1)
+}
+priv fn Vm.send_u32(mut v: Vm, iface: str, member: str, x: u32) {
+    let b = Body.new()
+    b.u32(x)
+    let _ = v.main.call(v.console, iface, member, b, 1)
+}
+/// Presses or releases a key by its QEMU number: the set 1 scancode, plus 0x80 for E0 keys.
+pub fn Vm.key(mut v: Vm, num: u32, down: bool) {
+    if num == 0 || num > 255 { return }
+    // A release for a key that is not down would confuse nothing, but it is noise.
+    if !down && !v.keys[num] { return }
+    v.keys[num] = down
+    v.send_u32("org.qemu.Display1.Keyboard", if down { "Press" } else { "Release" }, num)
+}
+pub fn Vm.button(mut v: Vm, num: u32, down: bool) {
+    let bit: u32 = 1 << num
+    if !down && v.buttons & bit == 0 { return }
+    v.buttons = if down { v.buttons | bit } else { v.buttons & ~bit }
+    v.send_u32("org.qemu.Display1.Mouse", if down { "Press" } else { "Release" }, num)
+}
+pub fn Vm.wheel(mut v: Vm, num: u32) {
+    v.button(num, true)
+    v.button(num, false)
+}
+pub fn Vm.point(mut v: Vm, x: u32, y: u32) {
+    let b = Body.new()
+    b.u32(std.num.min(x, v.frame.w.to_u32() - 1))
+    b.u32(std.num.min(y, v.frame.h.to_u32() - 1))
+    let _ = v.main.call(v.console, "org.qemu.Display1.Mouse", "SetAbsPosition", b, 1)
+}
+pub fn Vm.nudge(mut v: Vm, dx: i32, dy: i32) {
+    let b = Body.new()
+    b.i32(dx)
+    b.i32(dy)
+    let _ = v.main.call(v.console, "org.qemu.Display1.Mouse", "RelMotion", b, 1)
+}
+/// Lifts everything still held, so a dropped connection cannot leave a key stuck.
+pub fn Vm.release_all(mut v: Vm) {
+    for k in 0..256u32 { if v.keys[k] { v.key(k, false) } }
+    for b in 0..9u32 { if v.buttons & (1 << b) != 0 { v.button(b, false) } }
+}
+/// Makes the guest's lock keys match the client's (bit 0 scroll, 1 num, 2 caps).
+pub fn Vm.want_leds(mut v: Vm, leds: u32) {
+    v.want_leds = .Some(leds & 7)
+    v.ask_property("org.qemu.Display1.Keyboard", "Modifiers", .Leds)
+}
+priv fn Vm.sync_leds(mut v: Vm) {
+    let .Some(want) = v.want_leds else { return }
+    let .Some(have) = v.leds else { return }
+    v.want_leds = .None
+    for q in [(1u32, 0x46u32), (2u32, 0x45u32), (4u32, 0x3au32)] {
+        if (want ^ have) & q.0 != 0 {
+            v.key(q.1, true)
+            v.key(q.1, false)
+        }
+    }
+}

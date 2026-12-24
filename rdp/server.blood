@@ -1,0 +1,509 @@
+/// The server side of the connection sequence and the main channel, as a state machine that
+/// turns client messages into [[Event]]s and reply bytes. It does no I/O.
+namespace rdp
+
+/// A client's static virtual channel.
+pub struct Channel {
+    pub name: str
+    pub id: u16
+    pub options: u32
+    priv join: Joiner
+}
+
+/// What the client told us about itself while connecting.
+pub struct Peer {
+    pub name: str = ""
+    pub build: u32 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub bpp: u16 = 32
+    pub keyboard: u32 = 0
+    pub early: u16 = 0
+    pub connection_type: u8 = 0
+    pub scale: u32 = 100
+    pub user: str = ""
+    pub domain: str = ""
+    pub password: str = ""
+    pub cookie: str = ""
+    pub client_dir: str = ""
+}
+/// The client can use the graphics pipeline channel.
+pub fn Peer.gfx(p: Peer) -> bool { p.early & 0x0100 != 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Request, Upgrade, Connect, Attach, Info, Confirm, Finalize, Active, Closed }
+
+pub enum Event {
+    /// The negotiation reply is queued. Send it, then start TLS (and CredSSP for `PROTO_NLA`).
+    Upgrade { protocol: u32 }
+    /// Client Info arrived: check credentials, then call [[Server.admit]] or [[Server.refuse]].
+    Login
+    /// The session is up and may be drawn to.
+    Ready
+    /// `ext` is 0, 1 for an E0 prefix or 2 for E1.
+    Key { code: u8, ext: u8, up: bool }
+    Unicode { code: u16, up: bool }
+    Mouse { flags: u16, x: u16, y: u16 }
+    MouseX { flags: u16, x: u16, y: u16 }
+    MouseRel { flags: u16, dx: i16, dy: i16 }
+    Sync { leds: u32 }
+    /// A whole message on the static channel at index `chan`.
+    Data { chan: u64, data: std.bytes.Bytes }
+    Refresh
+    /// The client minimised (`on: false`) or restored its window.
+    Output { on: bool }
+    FrameAck { id: u32 }
+    Bye
+}
+
+pub struct ServerOptions {
+    /// Protocols on offer: any of `PROTO_TLS` and `PROTO_NLA`.
+    pub protocols: u32
+    pub width: u16
+    pub height: u16
+}
+
+pub struct Server {
+    pub phase: Phase
+    pub peer: Peer
+    pub caps: Caps
+    pub channels: Vec<Channel>
+    pub protocol: u32
+    pub width: u16
+    pub height: u16
+    pub bpp: u16
+    pub side: Side
+    priv offered: u32
+    priv requested: u32
+    priv joins: u64
+}
+
+pub fn Server.new(o: ServerOptions) -> Server {
+    Server {
+        phase: .Request, peer: Peer {}, caps: Caps.none(), channels: [], protocol: 0
+        width: o.width, height: o.height, bpp: 32
+        side: Side { server: true, user: SERVER_ID, share: 0x000103ea }
+        offered: o.protocols, requested: 0, joins: 0
+    }
+}
+
+/// The index of a static channel by name, ignoring case.
+pub fn Server.find(s: Server, name: str) -> Option<u64> {
+    for i in 0..s.channels.len() {
+        if s.channels[i].name == name { return .Some(i) }
+    }
+    .None
+}
+pub fn Server.send(s: Server, mut o: std.bytes.Bytes, chan: u64, data: [u8]) {
+    s.side.channel(mut o, s.channels[chan].id, data)
+}
+
+/// Handles one whole message as split off by [[frame_len]].
+pub fn Server.feed(mut s: Server, frame: [u8], mut o: std.bytes.Bytes, mut ev: Vec<Event>) fails { Bad } {
+    if frame[0] != 3 {
+        if s.phase is .Active | .Finalize { fast_input(frame, mut ev)? }
+        return
+    }
+    match s.phase {
+        .Request => s.on_request(frame, mut o, mut ev)?
+        .Upgrade | .Closed => {}
+        .Connect => s.on_connect(frame, mut o)?
+        _ => s.on_mcs(frame, mut o, mut ev)?
+    }
+}
+
+priv fn Server.on_request(mut s: Server, frame: [u8], mut o: std.bytes.Bytes, mut ev: Vec<Event>) fails { Bad } {
+    let q = parse_neg_request(frame)?
+    s.peer.cookie = q.cookie.clone()
+    s.requested = q.protocols ?? 0
+    let both = s.requested & s.offered
+    if both & PROTO_NLA != 0 { s.protocol = PROTO_NLA }
+    else if both & PROTO_TLS != 0 { s.protocol = PROTO_TLS }
+    else {
+        // Legacy RDP encryption is broken, so it is never offered.
+        push_neg_failure(mut o, if s.offered & PROTO_TLS == 0 { 5 } else { 1 })
+        s.phase = .Closed
+        ev.push(.Bye)
+        return
+    }
+    push_neg_response(mut o, s.protocol, 3)
+    s.phase = .Upgrade
+    ev.push(.Upgrade { protocol: s.protocol })
+}
+
+/// Call once TLS (and CredSSP) finished.
+pub fn Server.secured(mut s: Server) { s.phase = .Connect }
+
+priv fn Server.on_connect(mut s: Server, frame: [u8], mut o: std.bytes.Bytes) fails { Bad } {
+    let r = In.new(parse_connect_initial(frame)?)
+    while r.left() >= 4 {
+        let kind = r.u16()?
+        let len = r.u16()?.to_u64()
+        if len < 4 { fail Bad { what: "client data block" } }
+        let b = In.new(r.take(std.num.min(len - 4, r.left()))?)
+        match kind {
+            0xc001 => s.on_core(b)?
+            0xc003 => {
+                let n = b.u32()?
+                if n > 31 { fail Bad { what: "channel count" } }
+                for i in 0..n {
+                    let raw = b.take(8)?
+                    let end = raw.find_byte(0, 8, 0)
+                    let name = ascii_lower(raw[0..end])
+                    let options = b.u32()?
+                    s.channels.push(Channel { name, id: IO_CHANNEL + 1 + i.to_u16(), options, join: Joiner.new() })
+                }
+            }
+            _ => {}
+        }
+    }
+    let g = std.bytes.Bytes.new()
+    g.push_u16_le(0x0c01)
+    g.push_u16_le(16)
+    g.push_u32_le(0x00080011)
+    g.push_u32_le(s.requested)
+    g.push_u32_le(1)
+    let n = s.channels.len()
+    g.push_u16_le(0x0c03)
+    g.push_u16_le((8 + 2 * (n + n % 2)).to_u16())
+    g.push_u16_le(IO_CHANNEL)
+    g.push_u16_le(n.to_u16())
+    for c in s.channels { g.push_u16_le(c.id) }
+    if n % 2 == 1 { g.push_u16_le(0) }
+    // Encryption off: TLS already protects the stream.
+    g.push_bytes(b"\x02\x0c\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    push_connect_response(mut o, g)
+    s.phase = .Attach
+}
+
+priv fn Server.on_core(mut s: Server, b: In) fails { Bad } {
+    let r = b
+    r.skip(4)?
+    s.peer.width = r.u16()?
+    s.peer.height = r.u16()?
+    r.skip(4)?
+    s.peer.keyboard = r.u32()?
+    s.peer.build = r.u32()?
+    s.peer.name = from_utf16(r.take(32)?)
+    r.skip(76)?
+    // Everything from here on is optional.
+    if r.left() < 14 { return }
+    r.skip(8)?
+    let high = r.u16()?
+    let depths = r.u16()?
+    s.peer.early = r.u16()?
+    s.peer.bpp = high
+    if s.peer.early & 2 != 0 && depths & 8 != 0 { s.peer.bpp = 32 }
+    if r.left() < 66 { return }
+    r.skip(64)?
+    s.peer.connection_type = r.u8()?
+    if r.left() < 1 + 4 + 8 + 2 + 4 { return }
+    r.skip(15)?
+    s.peer.scale = r.u32()?
+}
+
+priv fn Server.on_mcs(mut s: Server, frame: [u8], mut o: std.bytes.Bytes, mut ev: Vec<Event>) fails { Bad } {
+    match parse_mcs(frame)? {
+        .Erect => {}
+        .Attach => {
+            let at = begin_tpkt(mut o)
+            o.push_bytes(b"\x2e\x00")
+            o.push_u16_be(SERVER_ID + 5)
+            end_tpkt(mut o, at)
+        }
+        .Join { user, channel } => {
+            let at = begin_tpkt(mut o)
+            o.push_bytes(b"\x3e\x00")
+            o.push_u16_be(user - USER_BASE)
+            o.push_u16_be(channel)
+            o.push_u16_be(channel)
+            end_tpkt(mut o, at)
+            s.phase = .Info
+        }
+        .Data { channel, at } => {
+            if channel == IO_CHANNEL { s.on_io(frame[at..], mut o, mut ev)? }
+            else if channel > IO_CHANNEL && (channel - IO_CHANNEL - 1).to_u64() < s.channels.len() {
+                let i = (channel - IO_CHANNEL - 1).to_u64()
+                let whole = std.bytes.Bytes.new()
+                if s.channels[i].join.feed(frame[at..], mut whole)? {
+                    ev.push(.Data { chan: i, data: move whole })
+                }
+            }
+        }
+        .Disconnect => ev.push(.Bye)
+        .AttachOk { .. } | .JoinOk { .. } => {}
+    }
+}
+
+priv fn Server.on_io(mut s: Server, d: [u8], mut o: std.bytes.Bytes, mut ev: Vec<Event>) fails { Bad } {
+    let r = In.new(d)
+    if s.phase is .Attach | .Info {
+        let flags = r.u16()?
+        r.skip(2)?
+        if flags & 0x40 == 0 { return }
+        s.on_info(r)?
+        ev.push(.Login)
+        return
+    }
+    let total = r.u16()?
+    if total < 6 { return }
+    let kind = r.u16()? & 0x0f
+    r.skip(2)?
+    if kind == PDU_CONFIRM & 0x0f {
+        r.skip(6)?
+        let n = r.u16()?.to_u64()
+        let m = r.u16()?.to_u64()
+        r.skip(n)?
+        s.caps = parse_caps(r.take(std.num.min(m, r.left()))?)?
+        s.phase = .Finalize
+        return
+    }
+    if kind != PDU_DATA & 0x0f { return }
+    r.skip(8)?
+    let op = r.u8()?
+    r.skip(3)?
+    match op {
+        D_SYNC => s.side.data(mut o, D_SYNC, b"\x01\x00\xea\x03")
+        D_CONTROL => {
+            let action = r.u16()?
+            if action == 4 { s.side.data(mut o, D_CONTROL, control_body(4, 0, 0)) }
+            if action == 1 { s.side.data(mut o, D_CONTROL, control_body(2, s.side.user, SERVER_ID.to_u32())) }
+        }
+        D_FONT_LIST => {
+            s.side.data(mut o, D_FONT_MAP, b"\x00\x00\x00\x00\x03\x00\x04\x00")
+            s.phase = .Active
+            ev.push(.Ready)
+        }
+        D_INPUT => slow_input(r, mut ev)?
+        D_REFRESH => ev.push(.Refresh)
+        D_SUPPRESS => {
+            let on = r.u8()? != 0
+            ev.push(.Output { on })
+        }
+        D_FRAME_ACK => {
+            let id = r.u32()?
+            ev.push(.FrameAck { id })
+        }
+        D_SHUTDOWN => ev.push(.Bye)
+        _ => {}
+    }
+}
+
+priv fn Server.on_info(mut s: Server, b: In) fails { Bad } {
+    let r = b
+    r.skip(4)?
+    let flags = r.u32()?
+    let nd = r.u16()?.to_u64()
+    let nu = r.u16()?.to_u64()
+    let np = r.u16()?.to_u64()
+    let ns = r.u16()?.to_u64()
+    let nw = r.u16()?.to_u64()
+    if flags & 0x10 == 0 { fail Bad { what: "client info is not unicode" } }
+    s.peer.domain = from_utf16(r.take(nd + 2)?)
+    s.peer.user = from_utf16(r.take(nu + 2)?)
+    s.peer.password = from_utf16(r.take(np + 2)?)
+    r.skip(ns + 2)?
+    r.skip(nw + 2)?
+}
+
+/// Lets the client in: completes licensing and sends the Demand Active message.
+pub fn Server.admit(mut s: Server, mut o: std.bytes.Bytes) {
+    s.bpp = if s.peer.bpp == 0 { 32 } else { s.peer.bpp }
+    s.license(mut o)
+    s.demand(mut o)
+}
+priv fn Server.license(s: Server, mut o: std.bytes.Bytes) {
+    let at = begin_mcs(mut o, true, s.side.user, IO_CHANNEL)
+    // Licensing: "valid client", so no licence exchange follows.
+    o.push_bytes(b"\x80\x00\x00\x00\xff\x03\x10\x00\x07\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00")
+    end_mcs(mut o, at)
+}
+/// Rejects the login with an error the client shows (MS-RDPBCGR 2.2.5.1.1).
+pub fn Server.refuse(mut s: Server, mut o: std.bytes.Bytes, code: u32) {
+    // Clients read an error only once licensing is over.
+    if s.phase is .Info { s.license(mut o) }
+    if s.phase is .Info | .Confirm | .Finalize | .Active { s.error_info(mut o, code) }
+    push_disconnect(mut o)
+    s.phase = .Closed
+}
+pub fn Server.error_info(s: Server, mut o: std.bytes.Bytes, code: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(code)
+    s.side.data(mut o, D_ERROR_INFO, b)
+}
+
+priv fn Server.demand(mut s: Server, mut o: std.bytes.Bytes) {
+    let c = standard_caps(true, s.width, s.height, s.bpp)
+    let at = s.side.begin_share(mut o, PDU_DEMAND)
+    o.push_u32_le(s.side.share)
+    o.push_u16_le(4)
+    o.push_u16_le((c.body.len() + 4).to_u16())
+    o.push_bytes(b"RDP\x00")
+    o.push_u16_le(c.count)
+    o.push_u16_le(0)
+    o.push_bytes(c.body)
+    o.push_u32_le(0)
+    s.side.end_share(mut o, at)
+    s.phase = .Confirm
+}
+
+/// Changes the desktop size by deactivating and reactivating the share, for clients without the
+/// graphics pipeline. `Ready` arrives again when it completes.
+pub fn Server.resize(mut s: Server, mut o: std.bytes.Bytes, w: u16, h: u16) {
+    s.width = w
+    s.height = h
+    let at = s.side.begin_share(mut o, PDU_DEACTIVATE)
+    o.push_u32_le(s.side.share)
+    o.push_u16_le(4)
+    o.push_bytes(b"RDP\x00")
+    s.side.end_share(mut o, at)
+    s.demand(mut o)
+}
+
+// ---------------------------------------------------------------- input
+
+pub fn fast_input(frame: [u8], mut ev: Vec<Event>) fails { Bad } {
+    let r = In.new(frame)
+    let h = r.u8()?
+    if h >> 6 != 0 { fail Bad { what: "encrypted fast-path input" } }
+    if r.u8()? & 0x80 != 0 { r.skip(1)? }
+    let n = (h >> 2) & 15
+    if n == 0 { n = r.u8()? }
+    for _ in 0..n {
+        let e = r.u8()?
+        let f = e & 0x1f
+        match e >> 5 {
+            0 => {
+                let code = r.u8()?
+                ev.push(.Key { code, ext: (f >> 1) & 3, up: f & 1 != 0 })
+            }
+            1 | 2 | 5 => push_mouse(mut r, e >> 5, mut ev)?
+            3 => ev.push(.Sync { leds: f.to_u32() })
+            4 => {
+                let code = r.u16()?
+                ev.push(.Unicode { code, up: f & 1 != 0 })
+            }
+            6 => r.skip(4)?
+            _ => { fail Bad { what: "fast-path input event" } }
+        }
+    }
+}
+fn push_mouse(mut r: In, kind: u8, mut ev: Vec<Event>) fails { Bad } {
+    let flags = r.u16()?
+    let x = r.u16()?
+    let y = r.u16()?
+    match kind {
+        1 => ev.push(.Mouse { flags, x, y })
+        2 => ev.push(.MouseX { flags, x, y })
+        _ => ev.push(.MouseRel { flags, dx: x.to_i16(), dy: y.to_i16() })
+    }
+}
+fn slow_input(b: In, mut ev: Vec<Event>) fails { Bad } {
+    let r = b
+    let n = r.u16()?
+    r.skip(2)?
+    for _ in 0..n {
+        r.skip(4)?
+        let kind = r.u16()?
+        match kind {
+            0 => {
+                r.skip(2)?
+                let leds = r.u32()?
+                ev.push(.Sync { leds })
+            }
+            4 | 5 => {
+                let f = r.u16()?
+                let code = r.u16()?
+                r.skip(2)?
+                if kind == 5 { ev.push(.Unicode { code, up: f & 0x8000 != 0 }) }
+                else { ev.push(.Key { code: code.to_u8(), ext: ((f >> 8) & 1).to_u8() | ((f >> 8) & 2).to_u8(), up: f & 0x8000 != 0 }) }
+            }
+            0x8001 => push_mouse(mut r, 1, mut ev)?
+            0x8002 => push_mouse(mut r, 2, mut ev)?
+            0x8004 => push_mouse(mut r, 5, mut ev)?
+            _ => r.skip(6)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fast-path output
+
+pub const F_BITMAP: u8 = 1
+pub const F_SURFACE: u8 = 4
+pub const F_PTR_NULL: u8 = 5
+pub const F_PTR_DEFAULT: u8 = 6
+pub const F_PTR_MOVE: u8 = 8
+pub const F_PTR_CACHED: u8 = 10
+pub const F_PTR_NEW: u8 = 11
+pub const F_PTR_LARGE: u8 = 12
+
+/// Sends one fast-path update, fragmenting it when it is larger than one message allows.
+pub fn push_fast(mut o: std.bytes.Bytes, code: u8, data: [u8]) {
+    let max: u64 = 16000
+    let at: u64 = 0
+    while true {
+        let n = std.num.min(data.len() - at, max)
+        let first = at == 0
+        let last = at + n == data.len()
+        let frag: u8 = if first && last { 0 } else if last { 1 } else if first { 2 } else { 3 }
+        o.push_byte(0)
+        o.push_u16_be((n + 6).to_u16() | 0x8000)
+        o.push_byte(code | (frag << 4))
+        o.push_u16_le(n.to_u16())
+        o.push_bytes(data[at..at + n])
+        at += n
+        if last { break }
+    }
+}
+
+/// Sets the pointer from top-down BGRA pixels.
+pub fn push_pointer(mut o: std.bytes.Bytes, w: u64, h: u64, hot_x: u64, hot_y: u64, bgra: [u8]) {
+    let b = std.bytes.Bytes.new()
+    let and_stride = ((w + 15) / 16) * 2
+    let xor_len = w * h * 4
+    let large = w > 96 || h > 96
+    b.push_u16_le(32)
+    b.push_u16_le(0)
+    b.push_u16_le(hot_x.to_u16())
+    b.push_u16_le(hot_y.to_u16())
+    b.push_u16_le(w.to_u16())
+    b.push_u16_le(h.to_u16())
+    if large {
+        b.push_u32_le((and_stride * h).to_u32())
+        b.push_u32_le(xor_len.to_u32())
+    } else {
+        b.push_u16_le((and_stride * h).to_u16())
+        b.push_u16_le(xor_len.to_u16())
+    }
+    let y = h
+    while y > 0 {
+        y -= 1
+        b.push_bytes(bgra[y * w * 4..(y + 1) * w * 4])
+    }
+    y = h
+    while y > 0 {
+        y -= 1
+        for byte in 0..and_stride {
+            let m: u8 = 0
+            for bit in 0..8u64 {
+                let x = byte * 8 + bit
+                // A set bit with a black pixel means "leave the screen alone".
+                if x >= w || bgra[(y * w + x) * 4 + 3] == 0 { m |= 0x80u8 >> bit.to_u8() }
+            }
+            b.push_byte(m)
+        }
+    }
+    push_fast(mut o, if large { F_PTR_LARGE } else { F_PTR_NEW }, b)
+}
+pub fn push_pointer_hidden(mut o: std.bytes.Bytes) { push_fast(mut o, F_PTR_NULL, b"") }
+
+test "fast-path input decodes keys and mouse" {
+    let ev: Vec<Event> = []
+    fast_input(b"\x08\x0c\x00\x1e\x01\x1e\x20\x00\x08\x05\x00\x06\x00", mut ev) catch { Bad { .. } => {} }
+    assert ev.len() == 2
+    ev.clear()
+    fast_input(b"\x0c\x0d\x00\x1e\x03\x48\x20\x00\x08\x05\x00\x06\x00", mut ev)?
+    assert ev.len() == 3
+    assert ev[1] is .Key { code: 0x48, ext: 1, up: true }
+    assert ev[2] is .Mouse { flags: 0x0800, x: 5, y: 6 }
+}

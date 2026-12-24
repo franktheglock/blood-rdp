@@ -1,0 +1,68 @@
+/// The QEMU Machine Protocol: one JSON object per line over a Unix socket.
+namespace vmrdpd
+
+@derive(Show)
+pub struct QmpError { pub why: str }
+
+pub struct Qmp {
+    fd: i32
+    rx: std.bytes.Bytes
+}
+
+/// Connects and leaves negotiation mode. QEMU serves one client per monitor socket at a time, so
+/// hold this only as long as needed.
+pub fn Qmp.open(path: str) -> Qmp needs { native.Sys } fails { QmpError } {
+    let fd = native.Sys.unix_connect(native.cstr(path))
+    if fd < 0 { fail QmpError { why: "cannot connect to QMP socket $path: errno ${0 - fd}" } }
+    let q = Qmp { fd, rx: std.bytes.Bytes.new() }
+    errdefer native.Sys.close(fd)
+    q.wait("QMP")?
+    let _ = q.run("{\"execute\":\"qmp_capabilities\"}")?
+    q
+}
+pub fn Qmp.close(move q: Qmp) needs { native.Sys } {
+    native.Sys.close(q.fd)
+    ()
+}
+
+/// Reads lines until one has the top-level member `key` (or "error"), skipping events.
+priv fn Qmp.wait(mut q: Qmp, key: str) -> str needs { native.Sys } fails { QmpError } {
+    let until = native.Sys.now_us() + 10_000_000
+    while true {
+        let end = q.rx.view_of().find_byte(0, q.rx.len(), '\n')
+        if end < q.rx.len() {
+            let line = std.text.from_utf8_lossy(q.rx.view_range(0, end))
+            q.rx.consume(end + 1)
+            if has_field(line, "error") { fail QmpError { why: line } }
+            if has_field(line, key) { return line }
+            continue
+        }
+        let left = until - native.Sys.now_us()
+        if left <= 0 { fail QmpError { why: "QMP timed out (is another client using the socket?)" } }
+        let ev: [u8; 1] = [1]
+        let _ = native.Sys.poll([q.fd], mut ev, (left / 1000 + 1).to_i32())
+        if ev[0] == 0 { continue }
+        let buf: Vec<u8> = Vec.zeroed_u8(65536)
+        let n = native.Sys.recv(q.fd, mut buf.view_of_mut())
+        if n <= 0 { fail QmpError { why: "QMP closed" } }
+        q.rx.push_bytes(buf.view_of()[..n.to_u64()])
+    }
+    ""
+}
+fn has_field(line: str, key: str) -> bool {
+    try { let _ = std.json.Cursor.new(line).field(key)?; true } catch { std.json.Bad { .. } => false }
+}
+/// Runs one command and answers the whole reply line.
+pub fn Qmp.run(mut q: Qmp, json: str) -> str needs { native.Sys } fails { QmpError } {
+    let line = std.bytes.of_str("$json\n")
+    if native.Sys.send(q.fd, line) != line.len().to_i64() { fail QmpError { why: "QMP write failed" } }
+    q.wait("return")?
+}
+/// Runs a command with a descriptor attached.
+pub fn Qmp.run_fd(mut q: Qmp, json: str, pass: i32) -> str needs { native.Sys } fails { QmpError } {
+    let line = std.bytes.of_str("$json\n")
+    if native.Sys.send_fd(q.fd, line, pass) != line.len().to_i64() { fail QmpError { why: "QMP write failed" } }
+    q.wait("return")?
+}
+/// `s` as a JSON string literal.
+pub fn json_str(s: str) -> str { std.json.encode(s) }

@@ -1,0 +1,359 @@
+/// Audio output (MS-RDPEA), clipboard (MS-RDPECLIP) and display control (MS-RDPEDISP).
+namespace rdp
+
+// ---------------------------------------------------------------- audio
+
+@derive(Copy, Eq, Show)
+pub struct AudioFormat { pub tag: u16, pub channels: u16, pub rate: u32, pub bits: u16 }
+
+fn push_audio_format(mut o: std.bytes.Bytes, f: AudioFormat) {
+    let block = f.channels * (f.bits / 8)
+    o.push_u16_le(f.tag)
+    o.push_u16_le(f.channels)
+    o.push_u32_le(f.rate)
+    o.push_u32_le(f.rate * block.to_u32())
+    o.push_u16_le(block)
+    o.push_u16_le(f.bits)
+    o.push_u16_le(0)
+}
+fn read_audio_format(mut r: In) -> AudioFormat fails { Bad } {
+    let tag = r.u16()?
+    let channels = r.u16()?
+    let rate = r.u32()?
+    r.skip(6)?
+    let bits = r.u16()?
+    let extra = r.u16()?.to_u64()
+    r.skip(extra)?
+    AudioFormat { tag, channels, rate, bits }
+}
+
+/// The server end of audio output. It offers PCM in one format and streams blocks of it.
+pub struct SoundServer {
+    pub format: AudioFormat
+    /// The client's index for our format, once it has accepted it.
+    pub index: Option<u16>
+    pub version: u16
+    pub in_flight: u64
+    priv block: u8
+}
+pub fn SoundServer.new(format: AudioFormat) -> SoundServer {
+    SoundServer { format, index: .None, version: 0, in_flight: 0, block: 0 }
+}
+/// The message that opens the exchange.
+pub fn SoundServer.hello(s: SoundServer, mut o: std.bytes.Bytes) {
+    o.push_bytes(b"\x07\x00\x26\x00")
+    o.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x08\x00\x00")
+    push_audio_format(mut o, s.format)
+}
+pub fn SoundServer.feed(mut s: SoundServer, d: [u8], mut o: std.bytes.Bytes) fails { Bad } {
+    let r = In.new(d)
+    let kind = r.u8()?
+    r.skip(3)?
+    match kind {
+        7 => {
+            r.skip(14)?
+            let n = r.u16()?
+            r.skip(1)?
+            s.version = r.u16()?
+            r.skip(1)?
+            for i in 0..n {
+                if read_audio_format(mut r)? == s.format { s.index = .Some(i) }
+            }
+            // A training message measures the link; clients expect one before audio.
+            if s.version >= 6 { o.push_bytes(b"\x06\x00\x04\x00\x01\x00\x00\x00") }
+        }
+        5 => {
+            if s.in_flight > 0 { s.in_flight -= 1 }
+        }
+        _ => {}
+    }
+}
+/// One block of PCM. `ms` is a wrapping millisecond clock. Each message in `o` is separate, so
+/// the caller gets the boundary back: older clients need the block split in two.
+pub fn SoundServer.wave(mut s: SoundServer, pcm: [u8], ms: u32, mut o: std.bytes.Bytes) -> u64 {
+    let .Some(i) = s.index else { return 0 }
+    s.block = s.block.wrapping_add(1)
+    s.in_flight += 1
+    if s.version >= 8 {
+        o.push_bytes(b"\x0d\x00")
+        o.push_u16_le((pcm.len() + 12).to_u16())
+        o.push_u16_le(ms.to_u16())
+        o.push_u16_le(i)
+        o.push_byte(s.block)
+        o.push_bytes(b"\x00\x00\x00")
+        o.push_u32_le(ms)
+        o.push_bytes(pcm)
+        return o.len()
+    }
+    o.push_bytes(b"\x02\x00")
+    o.push_u16_le((pcm.len() + 8).to_u16())
+    o.push_u16_le(ms.to_u16())
+    o.push_u16_le(i)
+    o.push_byte(s.block)
+    o.push_bytes(b"\x00\x00\x00")
+    o.push_bytes(pcm[..4])
+    let cut = o.len()
+    o.push_u32_le(0)
+    o.push_bytes(pcm[4..])
+    cut
+}
+
+// ---------------------------------------------------------------- clipboard
+
+pub const CF_UNICODE: u32 = 13
+/// The id this library gives "FileGroupDescriptorW" when it offers files.
+pub const CF_FILES: u32 = 0xc0fe
+
+pub enum ClipEvent {
+    /// The peer is ready for our format list.
+    Ready
+    /// The peer copied something. `text` and `files` are the format ids to ask for, or 0.
+    Offer { text: u32, files: u32 }
+    /// The peer wants our clipboard in this format.
+    Wanted { format: u32 }
+    /// The answer to our [[Clip.ask]]; `ok` is false when the peer refused.
+    Got { ok: bool, data: std.bytes.Bytes }
+    /// The peer reads part of file `index`; answer with [[Clip.give_range]]. `size` asks for its size.
+    WantRange { stream: u32, index: u32, size: bool, offset: u64, count: u32 }
+    GotRange { stream: u32, ok: bool, data: std.bytes.Bytes }
+}
+
+@derive(Show)
+pub struct ClipFile {
+    pub name: str
+    pub size: u64
+    pub dir: bool
+    /// False when the peer listed the file without its size.
+    pub sized: bool = true
+}
+
+/// Either end of the clipboard channel. Every method appends one message to `o`.
+pub struct Clip {
+    pub long_names: bool
+    pub peer_files: bool
+}
+pub fn Clip.new() -> Clip { Clip { long_names: false, peer_files: false } }
+
+fn clip_msg(mut o: std.bytes.Bytes, kind: u16, flags: u16, body: [u8]) {
+    o.push_u16_le(kind)
+    o.push_u16_le(flags)
+    o.push_u32_le(body.len().to_u32())
+    o.push_bytes(body)
+}
+/// Long format names, streamed file contents, and no local paths.
+pub fn Clip.caps(_c: Clip, mut o: std.bytes.Bytes) {
+    clip_msg(mut o, 7, 0, b"\x01\x00\x00\x00\x01\x00\x0c\x00\x02\x00\x00\x00\x0e\x00\x00\x00")
+}
+pub fn Clip.monitor_ready(_c: Clip, mut o: std.bytes.Bytes) { clip_msg(mut o, 1, 0, b"") }
+/// Tells the peer what we have copied.
+pub fn Clip.offer(c: Clip, mut o: std.bytes.Bytes, text: bool, files: bool) {
+    let b = std.bytes.Bytes.new()
+    if c.long_names {
+        if text {
+            b.push_u32_le(CF_UNICODE)
+            b.push_u16_le(0)
+        }
+        if files {
+            b.push_u32_le(CF_FILES)
+            push_utf16(mut b, "FileGroupDescriptorW\0")
+            b.push_u32_le(CF_FILES + 1)
+            push_utf16(mut b, "FileContents\0")
+        }
+    } else if text {
+        b.push_u32_le(CF_UNICODE)
+        b.resize(36, 0)
+    }
+    clip_msg(mut o, 2, 0, b)
+}
+pub fn Clip.ask(_c: Clip, mut o: std.bytes.Bytes, format: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(format)
+    clip_msg(mut o, 4, 0, b)
+}
+pub fn Clip.give(_c: Clip, mut o: std.bytes.Bytes, ok: bool, data: [u8]) {
+    clip_msg(mut o, 5, if ok { 1 } else { 2 }, data)
+}
+pub fn Clip.give_text(c: Clip, mut o: std.bytes.Bytes, text: str) {
+    let b = std.bytes.Bytes.new()
+    // Windows text uses CRLF.
+    push_utf16(mut b, text.replace("\r\n", "\n").replace("\n", "\r\n"))
+    b.push_u16_le(0)
+    c.give(mut o, true, b)
+}
+pub fn clip_text(d: [u8]) -> str { from_utf16(d).replace("\r\n", "\n") }
+
+pub fn Clip.ask_range(_c: Clip, mut o: std.bytes.Bytes, stream: u32, index: u32, size: bool, offset: u64, count: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(stream)
+    b.push_u32_le(index)
+    b.push_u32_le(if size { 1 } else { 2 })
+    b.push_u32_le(offset.to_u32())
+    b.push_u32_le((offset >> 32).to_u32())
+    b.push_u32_le(if size { 8 } else { count })
+    clip_msg(mut o, 8, 0, b)
+}
+pub fn Clip.give_range(_c: Clip, mut o: std.bytes.Bytes, stream: u32, ok: bool, data: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(data.len() + 4)
+    b.push_u32_le(stream)
+    b.push_bytes(data)
+    clip_msg(mut o, 9, if ok { 1 } else { 2 }, b)
+}
+
+pub fn Clip.feed(mut c: Clip, d: [u8], mut o: std.bytes.Bytes, mut ev: Vec<ClipEvent>) fails { Bad } {
+    let r = In.new(d)
+    let kind = r.u16()?
+    let flags = r.u16()?
+    let n = r.u32()?.to_u64()
+    let b = In.new(r.take(std.num.min(n, r.left()))?)
+    match kind {
+        7 => {
+            b.skip(12)?
+            let f = b.u32()?
+            c.long_names = f & 2 != 0
+            c.peer_files = f & 4 != 0
+        }
+        1 => ev.push(.Ready)
+        2 => {
+            let text: u32 = 0
+            let files: u32 = 0
+            while b.left() >= 6 {
+                let id = b.u32()?
+                let name = ""
+                if c.long_names {
+                    let from = b.at
+                    while b.u16()? != 0 {}
+                    name = from_utf16(b.d[from..b.at])
+                } else { name = from_utf16(b.take(std.num.min(b.left(), 32))?) }
+                if id == CF_UNICODE { text = id }
+                if name == "FileGroupDescriptorW" { files = id }
+            }
+            clip_msg(mut o, 3, 1, b"")
+            ev.push(.Offer { text, files })
+        }
+        4 => {
+            let format = b.u32()?
+            ev.push(.Wanted { format })
+        }
+        5 => {
+            let data = std.bytes.Bytes.new()
+            data.push_bytes(b.rest())
+            ev.push(.Got { ok: flags & 1 != 0, data: move data })
+        }
+        8 => {
+            let stream = b.u32()?
+            let index = b.u32()?
+            let how = b.u32()?
+            let lo = b.u32()?.to_u64()
+            let hi = b.u32()?.to_u64()
+            let count = b.u32()?
+            ev.push(.WantRange { stream, index, size: how & 1 != 0, offset: lo | (hi << 32), count })
+        }
+        9 => {
+            let stream = b.u32()?
+            let data = std.bytes.Bytes.new()
+            data.push_bytes(b.rest())
+            ev.push(.GotRange { stream, ok: flags & 1 != 0, data: move data })
+        }
+        _ => {}
+    }
+}
+
+/// CLIPRDR_FILELIST: a count and 592-byte FILEDESCRIPTORW records.
+pub fn push_file_list(mut o: std.bytes.Bytes, files: [ClipFile]) {
+    o.push_u32_le(files.len().to_u32())
+    for f in files {
+        // Attributes and size are valid; show progress.
+        o.push_u32_le(0x4044)
+        o.resize(o.len() + 32, 0)
+        o.push_u32_le(if f.dir { 0x10 } else { 0x80 })
+        o.resize(o.len() + 24, 0)
+        o.push_u32_le((f.size >> 32).to_u32())
+        o.push_u32_le(f.size.to_u32())
+        push_utf16_fixed(mut o, f.name.replace("/", "\\"), 520)
+    }
+}
+/// Parses a file list. Names come back with `/` separators and are refused when they could
+/// climb out of the folder they are written to.
+pub fn parse_file_list(d: [u8]) -> Vec<ClipFile> fails { Bad } {
+    let r = In.new(d)
+    let n = r.u32()?.to_u64()
+    if n * 592 > r.left() { fail Bad { what: "file list length" } }
+    let out: Vec<ClipFile> = []
+    for _ in 0..n {
+        let flags = r.u32()?
+        r.skip(32)?
+        let attr = r.u32()?
+        r.skip(24)?
+        let hi = r.u32()?.to_u64()
+        let lo = r.u32()?.to_u64()
+        let name = from_utf16(r.take(520)?).replace("\\", "/")
+        if !safe_name(name) { fail Bad { what: "file name" } }
+        let sized = flags & 0x40 != 0
+        out.push(ClipFile { name, size: if sized { (hi << 32) | lo } else { 0 }, dir: flags & 4 != 0 && attr & 0x10 != 0, sized })
+    }
+    out
+}
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.contains(":") || name.contains("\0") { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- display control
+
+pub const DISP_NAME: str = "Microsoft::Windows::RDS::DisplayControl"
+
+@derive(Copy, Eq, Show)
+pub struct Monitor { pub primary: bool, pub x: i32, pub y: i32, pub w: u32, pub h: u32, pub scale: u32 }
+
+pub fn push_disp_caps(mut o: std.bytes.Bytes) {
+    for v in [5u32, 20u32, 1u32, 8192u32, 8192u32] { o.push_u32_le(v) }
+}
+pub fn parse_layout(d: [u8]) -> Vec<Monitor> fails { Bad } {
+    let r = In.new(d)
+    let out: Vec<Monitor> = []
+    if r.u32()? != 2 { return out }
+    r.skip(4)?
+    let size = r.u32()?.to_u64()
+    if size < 40 { fail Bad { what: "monitor size" } }
+    let n = r.u32()?
+    for _ in 0..n {
+        let m = In.new(r.take(size)?)
+        let flags = m.u32()?
+        let x = m.i32()?
+        let y = m.i32()?
+        let w = m.u32()?
+        let h = m.u32()?
+        m.skip(12)?
+        out.push(Monitor { primary: flags & 1 != 0, x, y, w, h, scale: m.u32()? })
+    }
+    out
+}
+pub fn push_layout(mut o: std.bytes.Bytes, ms: [Monitor]) {
+    o.push_u32_le(2)
+    o.push_u32_le((16 + ms.len() * 40).to_u32())
+    o.push_u32_le(40)
+    o.push_u32_le(ms.len().to_u32())
+    for m in ms {
+        o.push_u32_le(if m.primary { 1 } else { 0 })
+        o.push_u32_le(m.x.to_u32())
+        o.push_u32_le(m.y.to_u32())
+        for v in [m.w, m.h, m.w * 254 / 960, m.h * 254 / 960, 0u32, m.scale, 100u32] { o.push_u32_le(v) }
+    }
+}
+
+test "file lists round trip and refuse names that escape" {
+    let o = std.bytes.Bytes.new()
+    push_file_list(mut o, [ClipFile { name: "a/b.txt", size: 5_000_000_000, dir: false }])
+    let l = parse_file_list(o)?
+    assert l.len() == 1 && l[0].name == "a/b.txt" && l[0].size == 5_000_000_000
+    assert !safe_name("../x") && !safe_name("/etc/passwd") && !safe_name("a//b") && !safe_name("c:x") && safe_name("a b/c")
+}
+test "monitor layouts round trip" {
+    let m = Monitor { primary: true, x: -1920, y: 0, w: 1920, h: 1080, scale: 150 }
+    let o = std.bytes.Bytes.new()
+    push_layout(mut o, [m])
+    assert parse_layout(o)? == [m]
+}

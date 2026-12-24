@@ -1,0 +1,45 @@
+/// Hot-plugging an in-memory CD image as a USB CD drive, over QMP.
+namespace vmrdpd
+
+pub struct Disc { priv qmp: str, priv n: u64, priv set: u64 }
+
+/// Plugs in the image behind `fd`. QEMU gets its own copy of the descriptor, so it needs no file
+/// access and nothing is written to the host's disk.
+pub fn Disc.insert(qmp: str, n: u64, fd: i32) -> Disc needs { native.Sys } fails { QmpError } {
+    let q = Qmp.open(qmp)?
+    let d = Disc { qmp: qmp.clone(), n, set: 0 }
+    let r = try {
+        let line = q.run_fd("{\"execute\":\"add-fd\",\"arguments\":{\"opaque\":\"vmrdpd\"}}", fd)?
+        d.set = try { std.json.Cursor.new(line).field("return")?.field("fdset-id")?.as_u64()? } catch { std.json.Bad { .. } => { fail QmpError { why: "add-fd reply" } } }
+        q.run("{\"execute\":\"blockdev-add\",\"arguments\":{\"node-name\":\"vmrdpd-cd$n\",\"driver\":\"raw\",\"read-only\":true,\"file\":{\"driver\":\"file\",\"filename\":\"/dev/fdset/${d.set}\",\"read-only\":true,\"locking\":\"off\"}}}")?
+        q.run("{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-bot\",\"id\":\"vmrdpd-usb$n\",\"attached\":false}}")?
+        q.run("{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"scsi-cd\",\"id\":\"vmrdpd-drv$n\",\"bus\":\"vmrdpd-usb$n.0\",\"drive\":\"vmrdpd-cd$n\"}}")?
+        // The guest sees the drive only now that its disc is in place.
+        q.run("{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine/peripheral/vmrdpd-usb$n\",\"property\":\"attached\",\"value\":true}}")?
+    }
+    if r is .Err(e) {
+        d.undo(mut q)
+        q.close()
+        fail e
+    }
+    q.close()
+    d
+}
+priv fn Disc.undo(d: Disc, mut q: Qmp) needs { native.Sys } {
+    let _ = try q.run("{\"execute\":\"device_del\",\"arguments\":{\"id\":\"vmrdpd-usb${d.n}\"}}")
+    // The block node stays busy until the device is really gone.
+    for _ in 0..20 {
+        let gone = try q.run("{\"execute\":\"blockdev-del\",\"arguments\":{\"node-name\":\"vmrdpd-cd${d.n}\"}}")
+        if gone is .Ok(_) { break }
+        native.Sys.sleep_us(5000)
+    }
+    let _ = try q.run("{\"execute\":\"remove-fd\",\"arguments\":{\"fdset-id\":${d.set}}}")
+    ()
+}
+pub fn Disc.eject(d: Disc) needs { native.Sys } {
+    let r = try Qmp.open(d.qmp)
+    if move r is .Ok(q) {
+        d.undo(mut q)
+        q.close()
+    }
+}

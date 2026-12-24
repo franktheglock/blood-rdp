@@ -1,0 +1,124 @@
+/// Files the client copied, fetched over the clipboard channel into a CD image for the guest.
+namespace vmrdpd
+
+struct Paste {
+    files: Vec<rdp.ClipFile>
+    iso: Option<Iso>
+    /// The image being filled.
+    fd: i32
+    file: u64
+    off: u64
+    stream: u32
+    asked: u64
+}
+
+/// Largest total size accepted. The image lives in memory until the session ends.
+const PASTE_LIMIT: u64 = 2 << 30
+const PASTE_CHUNK: u64 = 1 << 20
+
+fn Session.drop_paste(mut s: Session) needs { native.Sys } {
+    let p = std.mem.replace(mut s.paste, .None)
+    if move p is .Some(x) { if x.fd >= 0 { let _ = native.Sys.close(x.fd) } }
+}
+
+/// Begins with the file list the client sent.
+fn Session.start_paste(mut s: Session, list: [u8], c: Config, mut v: Vm) needs { native.Sys } {
+    s.drop_paste()
+    let r = try rdp.parse_file_list(list)
+    match move r {
+        .Err(e) => dbg_line(c, "paste refused: ${e.what}")
+        .Ok(files) => {
+            if files.len() == 0 || files.len() > 5000 {
+                dbg_line(c, "paste refused: ${files.len()} files")
+                return
+            }
+            dbg_line(c, "pasting ${files.len()} files or folders")
+            s.pastes += 1
+            s.paste = .Some(Paste { files: move files, iso: .None, fd: -1, file: 0, off: 0, stream: s.pastes, asked: 0 })
+            s.step_paste(c, mut v)
+        }
+    }
+}
+
+/// Asks for the next missing size, then for contents, then plugs the disc in.
+priv fn Session.step_paste(mut s: Session, c: Config, mut v: Vm) needs { native.Sys } {
+    let slot = std.mem.replace(mut s.paste, .None)
+    let .Some(p) = move slot else { return }
+    let .Some(chan) = s.clip_chan else { return }
+    let o = std.bytes.Bytes.new()
+    if p.iso is .None {
+        while p.file < p.files.len() && (p.files[p.file].dir || p.files[p.file].sized) { p.file += 1 }
+        if p.file < p.files.len() {
+            s.clip.ask_range(mut o, p.stream, p.file.to_u32(), true, 0, 8)
+            s.rdp.send(mut s.tx, chan, o)
+            p.asked = 0
+            s.paste = .Some(move p)
+            return
+        }
+        let total: u64 = 0
+        for f in p.files {
+            // One extent holds less than 4 GiB, and the sum must fit the limit anyway.
+            if f.size > PASTE_LIMIT { total = PASTE_LIMIT + 1 } else if total <= PASTE_LIMIT { total += f.size }
+        }
+        if total > PASTE_LIMIT {
+            dbg_line(c, "paste refused: more than ${PASTE_LIMIT >> 20} MiB")
+            return
+        }
+        let iso = iso_layout(p.files, "CLIPBOARD", native.Sys.unix_time())
+        p.fd = native.Sys.memfd(iso.total)
+        if p.fd < 0 || native.Sys.pwrite(p.fd, iso.head, 0) != iso.head.len().to_i64() {
+            dbg_line(c, "paste failed: no memory for the image")
+            if p.fd >= 0 { native.Sys.close(p.fd) }
+            return
+        }
+        p.iso = .Some(move iso)
+        p.file = 0
+        p.off = 0
+    }
+    while p.file < p.files.len() && (p.files[p.file].dir || p.off >= p.files[p.file].size) {
+        p.file += 1
+        p.off = 0
+    }
+    if p.file < p.files.len() {
+        p.asked = std.num.min(p.files[p.file].size - p.off, PASTE_CHUNK)
+        s.clip.ask_range(mut o, p.stream, p.file.to_u32(), false, p.off, p.asked.to_u32())
+        s.rdp.send(mut s.tx, chan, o)
+        s.paste = .Some(move p)
+        return
+    }
+    // QEMU insists that a read-only drive gets a read-only descriptor.
+    let ro = native.Sys.reopen_ro(p.fd)
+    native.Sys.close(p.fd)
+    let r = try v.insert(ro)
+    if ro >= 0 { native.Sys.close(ro) }
+    match r {
+        .Ok(_) => dbg_line(c, "the guest now has a CD with ${p.files.len()} files or folders")
+        .Err(e) => dbg_line(c, "paste failed: ${e.why}")
+    }
+}
+
+fn Session.on_paste_data(mut s: Session, stream: u32, ok: bool, data: [u8], c: Config, mut v: Vm) needs { native.Sys } {
+    let slot = std.mem.replace(mut s.paste, .None)
+    let .Some(p) = move slot else { return }
+    // Answers to an abandoned paste may still trickle in.
+    if stream != p.stream {
+        s.paste = .Some(move p)
+        return
+    }
+    let fine = ok
+    if p.iso is .Some(iso) {
+        let n = std.num.min(data.len(), p.asked)
+        fine = ok && n > 0 && native.Sys.pwrite(p.fd, data[..n], iso.offsets[p.file] + p.off) == n.to_i64()
+        p.off += n
+    } else if ok && data.len() >= 8 {
+        p.files[p.file].size = std.bytes.load_u64_le(data, 0)
+        p.files[p.file].sized = true
+    } else { fine = false }
+    if !fine {
+        dbg_line(c, "paste failed: the client could not supply \"${p.files[p.file].name}\"")
+        if p.fd >= 0 { native.Sys.close(p.fd) }
+        return
+    }
+    s.paste = .Some(move p)
+    s.step_paste(c, mut v)
+}

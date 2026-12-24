@@ -1,0 +1,130 @@
+/// Bindings to `shim.c`. Handles are opaque `u64`s where zero means "none"; the types that own
+/// them live in the packages that use them.
+namespace native
+
+/// A failed native call. `code` is a positive errno.
+@derive(Copy, Show, Eq)
+pub struct NativeError { pub code: i64 }
+
+pub shareable extern service Sys {
+    fn now_us() -> i64 = "np_now_us";
+    fn unix_time() -> i64 = "np_unix_time";
+    fn sleep_us(us: u32) = "np_sleep_us";
+    fn random(mut p: [u8]) -> i32 = "np_random";
+    fn log(p: [u8]) = "np_log";
+    fn getpid() -> i32 = "np_getpid";
+    fn getuid() -> i32 = "np_getuid";
+    fn init() = "np_init";
+    fn stopped() -> i32 = "np_stopped";
+    fn nonblock(fd: i32) -> i32 = "np_nonblock";
+    fn close(fd: i32) -> i32 = "np_close";
+    fn memfd(size: u64) -> i32 = "np_memfd";
+    fn reopen_ro(fd: i32) -> i32 = "np_reopen_ro";
+    fn pwrite(fd: i32, p: [u8], off: u64) -> i64 = "np_pwrite";
+    fn dup(fd: i32) -> i32 = "np_dup";
+
+    fn unix_connect(@ptr path: [u8]) -> i32 = "np_unix_connect";
+    fn unix_listen(@ptr path: [u8]) -> i32 = "np_unix_listen";
+    fn socketpair() -> i64 = "np_socketpair";
+    fn tcp_listen(@ptr host: [u8], @ptr port: [u8]) -> i32 = "np_tcp_listen";
+    fn accept(fd: i32, mut peer: [u8]) -> i32 = "np_accept";
+    fn tcp_connect(@ptr host: [u8], @ptr port: [u8], timeout_ms: i32) -> i32 = "np_tcp_connect";
+    fn recv(fd: i32, mut p: [u8]) -> i64 = "np_recv";
+    fn send(fd: i32, p: [u8]) -> i64 = "np_send";
+    fn poll(fds: [i32], mut ev: [u8], timeout_ms: i32) -> i32 = "np_poll";
+    fn send_fd(fd: i32, p: [u8], pass: i32) -> i64 = "np_send_fd";
+    fn recv_fds(fd: i32, mut p: [u8], mut fds: [i32], mut got: u32) -> i64 = "np_recv_fds";
+
+    fn map_open(fd: i32, size: u64) -> u64 = "np_map_open";
+    fn map_close(h: u64) = "np_map_close";
+    fn map_rect(h: u64, off: u64, stride: u32, row: u32, rows: u32, mut dst: [u8], doff: u64, dstride: u32) -> i32 = "np_map_rect";
+
+    fn tls_server_ctx(@ptr cert: [u8], @ptr key: [u8]) -> u64 = "np_tls_server_ctx";
+    fn tls_client_ctx(verify: i32) -> u64 = "np_tls_client_ctx";
+    fn tls_ctx_free(c: u64) = "np_tls_ctx_free";
+    fn tls_new(ctx: u64, fd: i32, server: i32, @ptr host: [u8]) -> u64 = "np_tls_new";
+    fn tls_free(h: u64) = "np_tls_free";
+    fn tls_shutdown(h: u64) = "np_tls_shutdown";
+    fn tls_handshake(h: u64) -> i64 = "np_tls_handshake";
+    fn tls_read(h: u64, mut p: [u8]) -> i64 = "np_tls_read";
+    fn tls_write(h: u64, p: [u8]) -> i64 = "np_tls_write";
+    fn tls_error(mut p: [u8]) -> i64 = "np_tls_error";
+    fn tls_version(h: u64, mut p: [u8]) -> i64 = "np_tls_version";
+    fn tls_pubkey(h: u64, local: i32, mut p: [u8]) -> i64 = "np_tls_pubkey";
+    fn tls_peer_der(h: u64, mut p: [u8]) -> i64 = "np_tls_peer_der";
+    fn cert_info(der: [u8], mut p: [u8]) -> i64 = "np_cert_info";
+    fn make_cert(@ptr cert: [u8], @ptr key: [u8], @ptr cn: [u8]) -> i32 = "np_make_cert";
+
+    fn enc_open(kind: i32, w: i32, h: i32, fps: i32, qp: i32, @ptr dev: [u8]) -> u64 = "np_enc_open";
+    fn enc_frame(h: u64, nv12: [u8], idr: i32, mut out: [u8]) -> i64 = "np_enc_frame";
+    fn enc_close(h: u64) = "np_enc_close";
+    fn dec_open() -> u64 = "np_dec_open";
+    fn dec_frame(h: u64, data: [u8], mut out: [u8], mut dims: [u32]) -> i64 = "np_dec_frame";
+    fn dec_close(h: u64) = "np_dec_close";
+}
+
+/// `s` as NUL-terminated bytes. A NUL inside `s` ends the C string there.
+pub fn cstr(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len() + 1)
+    v.push_str(s)
+    v.push(0)
+    v
+}
+
+/// Turns a `-errno` result into a failure.
+pub fn check(r: i64) -> i64 fails { NativeError } {
+    if r < 0 { fail NativeError { code: 0 - r } }
+    r
+}
+
+pub fn check32(r: i32) -> i32 fails { NativeError } {
+    if r < 0 { fail NativeError { code: 0 - r.to_i64() } }
+    r
+}
+
+pub fn socketpair() -> (i32, i32) needs { Sys } fails { NativeError } {
+    let r = check(Sys.socketpair())?
+    ((r & 0xffffffff).to_i32(), (r >> 32).to_i32())
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { Sys } fails { NativeError } {
+    let v: Vec<u8> = Vec.zeroed_u8(n)
+    check32(Sys.random(mut v.view_of_mut()))?
+    v
+}
+
+test "a socket pair carries bytes and a descriptor" {
+    provide { Sys } {
+        let (a, b) = socketpair()?
+        let (c, d) = socketpair()?
+        assert Sys.send_fd(a, b"hi", c) == 2
+        let buf: Vec<u8> = Vec.zeroed_u8(16)
+        let fds: Vec<i32> = Vec.filled(4, -1)
+        let got: u32 = 0
+        assert Sys.recv_fds(b, mut buf.view_of_mut(), mut fds.view_of_mut(), mut got) == 2
+        assert got == 1
+        // Bytes written to the received descriptor arrive at its peer.
+        assert Sys.send(fds[0], b"yo") == 2
+        assert Sys.recv(d, mut buf.view_of_mut()) == 2
+        assert buf[0] == 'y'
+        for fd in [a, b, c, d, fds[0]] { Sys.close(fd) }
+    }
+}
+
+test "encode and decode one H.264 frame with x264" {
+    provide { Sys } {
+        let h = Sys.enc_open(3, 64, 64, 30, 20, cstr(""))
+        assert h != 0
+        let nv: Vec<u8> = Vec.filled(64 * 64 * 3 / 2, 128)
+        let out: Vec<u8> = Vec.zeroed_u8(1 << 16)
+        let n = Sys.enc_frame(h, nv, 1, mut out.view_of_mut())
+        assert n > 0
+        let d = Sys.dec_open()
+        let pic: Vec<u8> = Vec.zeroed_u8(1 << 16)
+        let dims: Vec<u32> = Vec.filled(2, 0)
+        assert Sys.dec_frame(d, out.view_of()[0..n.to_u64()], mut pic.view_of_mut(), mut dims.view_of_mut()) == 6144
+        assert dims[0] == 64 && pic[100] == 128
+        Sys.enc_close(h)
+        Sys.dec_close(d)
+    }
+}

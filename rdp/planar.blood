@@ -1,0 +1,204 @@
+/// The RDP 6.0 planar codec (MS-RDPEGDI 2.2.2.5.1): lossless, one run-length coded plane per
+/// colour, with each row stored as the difference from the row above.
+namespace rdp
+
+/// Codes one row. `prev` empty means the first row, which is stored as is.
+@overflow(wrap)
+fn planar_row(row: [u8], mut o: std.bytes.Bytes) {
+    let n = row.len()
+    let raw: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let last: u8 = if i == 0 { 0 } else { row[i - 1] }
+        let e = i
+        while e < n && row[e] == last { e += 1 }
+        let run = e - i
+        if run < 3 {
+            i = if run == 0 { i + 1 } else { e }
+            continue
+        }
+        // Flush the literals before the run; the last group carries the run's first 15.
+        while i - raw > 15 {
+            o.push_byte(0xf0)
+            o.push_bytes(row[raw..raw + 15])
+            raw += 15
+        }
+        let k: u64 = 0
+        if i > raw {
+            k = std.num.min(run, 15)
+            o.push_byte((((i - raw) << 4) | k).to_u8())
+            o.push_bytes(row[raw..i])
+        }
+        let left = run - k
+        while left >= 3 {
+            if left >= 32 {
+                let m = std.num.min(left, 47)
+                o.push_byte((((m - 32) << 4) | 2).to_u8())
+                left -= m
+            } else if left >= 16 {
+                o.push_byte((((left - 16) << 4) | 1).to_u8())
+                left = 0
+            } else {
+                o.push_byte(left.to_u8())
+                left = 0
+            }
+        }
+        // One or two leftover repeats are cheaper as literals of the next group.
+        i = e
+        raw = e - left
+    }
+    while raw < n {
+        let m = std.num.min(n - raw, 15)
+        o.push_byte((m << 4).to_u8())
+        o.push_bytes(row[raw..raw + m])
+        raw += m
+    }
+}
+
+/// Appends rectangle `r` as a planar bitmap. `classic` stores it as bitmap updates want it:
+/// rows bottom-up and always run-length coded with an (opaque) alpha plane, the one form every
+/// old client decodes. The graphics pipeline wants rows top-down and needs no alpha.
+@overflow(wrap)
+pub fn Frame.push_planar(f: Frame, r: Rect, classic: bool, mut o: std.bytes.Bytes) {
+    let flip = classic
+    let start = o.len()
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    let fs = f.stride()
+    let px: [u8] = f.px
+    let row: Vec<u8> = Vec.zeroed_u8(w)
+    o.push_byte(if classic { 0x10 } else { 0x30 })
+    if classic {
+        for x in 0..w { row[x] = 255 }
+        planar_row(row, mut o)
+        for x in 0..w { row[x] = 0 }
+        for _ in 1..h { planar_row(row, mut o) }
+    }
+    for plane in [2u64, 1u64, 0u64] {
+        for y in 0..h {
+            let line = if flip { r.y1 - 1 - y } else { r.y0 + y }
+            let at = line * fs + r.x0 * 4 + plane
+            if y == 0 {
+                for x in 0..w { row[x] = px[at + x * 4] }
+            } else {
+                let up = if flip { at + fs } else { at - fs }
+                for x in 0..w {
+                    // Zigzag: small differences of either sign become small bytes.
+                    let d = (px[at + x * 4] - px[up + x * 4]).to_i8()
+                    row[x] = ((d << 1) ^ (d >> 7)).to_u8()
+                }
+            }
+            planar_row(row, mut o)
+        }
+        if !classic && o.len() - start > w * h * 3 { break }
+    }
+    if !classic && o.len() - start > w * h * 3 {
+        o.truncate(start)
+        o.push_byte(0x20)
+        for plane in [2u64, 1u64, 0u64] {
+            for y in 0..h {
+                let line = if flip { r.y1 - 1 - y } else { r.y0 + y }
+                let at = line * fs + r.x0 * 4 + plane
+                for x in 0..w { o.push_byte(px[at + x * 4]) }
+            }
+        }
+        o.push_byte(0)
+    }
+}
+
+/// Decodes a planar bitmap into rectangle `r`.
+@overflow(wrap)
+pub fn Frame.read_planar(mut f: Frame, r: Rect, flip: bool, data: [u8]) fails { Bad } {
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    let i = In.new(data)
+    let head = i.u8()?
+    if head & 7 != 0 { fail Bad { what: "planar colour loss" } }
+    let rle = head & 0x10 != 0
+    let fs = f.stride()
+    let first: u64 = if head & 0x20 != 0 { 1 } else { 0 }
+    let line: Vec<u8> = Vec.zeroed_u8(w)
+    for p in first..4u64 {
+        let plane = 3 - p
+        for x in 0..w { line[x] = 0 }
+        for y in 0..h {
+            let x: u64 = 0
+            let last: i32 = 0
+            while x < w {
+                if !rle {
+                    line[x] = i.u8()?
+                    x += 1
+                    continue
+                }
+                let c = i.u8()?
+                let raw = (c >> 4).to_u64()
+                let run = (c & 15).to_u64()
+                if run == 1 || run == 2 {
+                    run = raw + run * 16
+                    raw = 0
+                }
+                if raw + run > w - x { fail Bad { what: "planar run" } }
+                for _ in 0..raw {
+                    let b = i.u8()?
+                    last = if y == 0 { b.to_i32() } else if b & 1 != 0 { -1 - (b >> 1).to_i32() } else { (b >> 1).to_i32() }
+                    line[x] = if y == 0 { b } else { (line[x].to_i32() + last).to_u8() }
+                    x += 1
+                }
+                for _ in 0..run {
+                    line[x] = if y == 0 { last.to_u8() } else { (line[x].to_i32() + last).to_u8() }
+                    x += 1
+                }
+            }
+            let to = if flip { r.y1 - 1 - y } else { r.y0 + y } * fs + r.x0 * 4 + plane
+            for k in 0..w { f.px[to + k * 4] = line[k] }
+        }
+    }
+    if first == 1 {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 { f.px[y * fs + x * 4 + 3] = 255 }
+        }
+    }
+}
+
+fn planar_round(src: [u8], w: u64, h: u64, flip: bool) -> bool fails { Bad } {
+    let f = Frame.new(w, h)
+    let r = Rect { x0: 0, y0: 0, x1: w, y1: h }
+    f.write(r, src, w * 4)
+    let o = std.bytes.Bytes.new()
+    f.push_planar(r, flip, mut o)
+    let g = Frame.new(w, h)
+    g.read_planar(r, flip, o)?
+    for y in 0..h {
+        let at = y * f.stride()
+        if !f.px[at..at + w * 4].eq(g.px[at..at + w * 4]) { return false }
+    }
+    true
+}
+test "planar round trips gradients, flats and text-like rows" {
+    assert planar_round(ramp(64, 64), 64, 64, false)?
+    assert planar_round(ramp(61, 7), 61, 7, true)?
+    assert planar_round(Vec.filled<u8>(64 * 64 * 4, 200), 64, 64, false)?
+}
+test "planar round trips random pictures" (seed: u64, mut random: std.Tape) {
+    let w = 1 + random.pick(64)
+    let h = 1 + random.pick(20)
+    let v: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let c: u8 = 0
+    for _ in 0..w * h * 4 {
+        if random.pick(4) == 0 { c = random.pick(256).to_u8() }
+        v.push(c)
+    }
+    assert planar_round(v, w, h, random.pick(2) == 1)?
+}
+pub fn bench_planar_tile(mut b: std.perf.Bencher) -> u64 {
+    let f = Frame.new(64, 64)
+    f.write(Rect { x0: 0, y0: 0, x1: 64, y1: 64 }, ramp(64, 64), 256)
+    let o = std.bytes.Bytes.new()
+    let acc: u64 = 0
+    while b.step() {
+        o.clear()
+        f.push_planar(Rect { x0: 0, y0: 0, x1: 64, y1: 64 }, false, mut o)
+        acc += o.len()
+    }
+    acc
+}

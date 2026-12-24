@@ -1,0 +1,667 @@
+/// One RDP client: transport security, login, painting, input, sound and clipboard.
+namespace vmrdpd
+
+pub struct Config {
+    pub listen: str = ""
+    pub user: str = ""
+    pub password: str = ""
+    /// No login at all. Only sensible behind another authenticated transport.
+    pub open: bool = false
+    /// Refuse clients that cannot do Network Level Authentication.
+    pub nla_only: bool = false
+    pub cert: str = ""
+    pub key: str = ""
+    pub encoder: str = "auto"
+    pub device: str = ""
+    pub qp: u64 = 21
+    pub fps: u64 = 60
+    pub audio: bool = true
+    pub clipboard: bool = true
+    pub resize: bool = true
+    pub view_only: bool = false
+    /// Send every change as H.264 and never sharpen it afterwards.
+    pub video_only: bool = false
+    pub name: str = "VM"
+    pub verbose: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Stage { Plain, Tls, Nla, Run, Dead }
+
+/// What the event loop must do after feeding a session.
+@derive(Copy, Eq, Show)
+pub enum Ask { Nothing, Login, Denied, Closed }
+
+@derive(Copy, Eq, Show)
+enum ClipUse { Type, Guest, Files }
+
+pub struct Session {
+    pub fd: i32
+    pub peer: str
+    pub stage: Stage
+    pub active: bool
+    /// Logged in; the session owns the console from here on.
+    pub admitted: bool
+    resume: bool
+    pub born: i64
+    tls: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64
+    want_write: bool
+    pub rdp: rdp.Server
+    nla: Option<rdp.NlaServer>
+    dvc: Option<rdp.Dvc>
+    gfx: rdp.GfxServer
+    gfx_id: u32
+    disp_id: u32
+    gfx_deadline: i64
+    visible: bool
+    enc: u64
+    enc_kind: i32
+    enc_w: u64
+    enc_h: u64
+    enc_failed: bool
+    fresh: bool
+    nv12: Vec<u8>
+    stale: Vec<bool>
+    lossy: Vec<bool>
+    unit: Vec<u8>
+    msg: std.bytes.Bytes
+    seg: std.bytes.Bytes
+    tokens: i64
+    token_at: i64
+    next_paint: i64
+    changed_at: i64
+    sent_at: Vec<i64>
+    rtt: i64
+    snd_chan: Option<u64>
+    snd: Option<rdp.SoundServer>
+    clip_chan: Option<u64>
+    clip: rdp.Clip
+    clip_ready: bool
+    clip_text: u32
+    clip_files: u32
+    /// Why each outstanding clipboard request was made, oldest first.
+    clip_asks: Vec<ClipUse>
+    guest_text: bool
+    /// The client waits for the guest's text.
+    text_wanted: bool
+    /// The guest's text is being checked for file names.
+    probing: bool
+    paste: Option<Paste>
+    pastes: u32
+    queue: Vec<rdp.Event>
+    pause: bool
+    mods: u8
+    mouse_x: i32
+    mouse_y: i32
+    pub stats_frames: u64
+    pub stats_video: u64
+    pub stats_bytes: u64
+}
+
+pub fn Session.new(fd: i32, peer: str, now: i64, c: Config) -> Session {
+    let protocols = if c.open { rdp.PROTO_TLS } else if c.nla_only { rdp.PROTO_NLA } else { rdp.PROTO_TLS | rdp.PROTO_NLA }
+    Session {
+        fd, peer: peer.clone(), stage: .Plain, active: false, admitted: false, resume: false, born: now, tls: 0
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, want_write: false
+        rdp: rdp.Server.new(rdp.ServerOptions { protocols, width: 1024, height: 768 })
+        nla: .None, dvc: .None, gfx: rdp.GfxServer.new(), gfx_id: 0, disp_id: 0, gfx_deadline: 0, visible: true
+        enc: 0, enc_kind: 0, enc_w: 0, enc_h: 0, enc_failed: false, fresh: true, nv12: [], stale: [], lossy: [], unit: []
+        msg: std.bytes.Bytes.new(), seg: std.bytes.Bytes.new(), tokens: 0, token_at: now, next_paint: 0, changed_at: 0
+        sent_at: Vec.filled(64, 0), rtt: 0
+        snd_chan: .None, snd: .None, clip_chan: .None, clip: rdp.Clip.new(), clip_ready: false, clip_text: 0, clip_files: 0, clip_asks: [], guest_text: false
+        text_wanted: false, probing: false, paste: .None, pastes: 0, queue: [], pause: false, mods: 0, mouse_x: -1, mouse_y: -1
+        stats_frames: 0, stats_video: 0, stats_bytes: 0
+    }
+}
+pub fn Session.wants_write(s: Session) -> bool { s.want_write || s.sent < s.tx.len() }
+pub fn Session.close(mut s: Session) needs { native.Sys } {
+    s.drop_paste()
+    s.drop_encoder()
+    if s.tls != 0 {
+        native.Sys.tls_shutdown(s.tls)
+        native.Sys.tls_free(s.tls)
+        s.tls = 0
+    }
+    if s.fd >= 0 { native.Sys.close(s.fd) }
+    s.fd = -1
+    s.stage = .Dead
+}
+fn Session.drop_encoder(mut s: Session) needs { native.Sys } {
+    if s.enc != 0 { native.Sys.enc_close(s.enc) }
+    s.enc = 0
+}
+
+/// The connection broke, or the client did something the protocol forbids.
+@derive(Show)
+pub struct Gone { pub why: str }
+
+/// Sends queued bytes until the socket is full.
+pub fn Session.flush(mut s: Session) needs { native.Sys } fails { Gone } {
+    s.want_write = false
+    while s.sent < s.tx.len() {
+        let d = s.tx.view_range(s.sent, s.tx.len())
+        let n: i64 = 0
+        if s.tls != 0 {
+            n = native.Sys.tls_write(s.tls, d)
+            if n == -1 { return }
+            if n == -2 {
+                s.want_write = true
+                return
+            }
+        } else {
+            n = native.Sys.send(s.fd, d)
+            if n == -11 { return }
+        }
+        if n <= 0 { fail Gone { why: "write failed" } }
+        s.sent += n.to_u64()
+        s.stats_bytes += n.to_u64()
+    }
+    s.tx.clear()
+    s.sent = 0
+}
+fn Session.backlog(s: Session) -> u64 { s.tx.len() - s.sent }
+
+/// Reads and handles everything available.
+pub fn Session.pump(mut s: Session, ctx: u64, c: Config) -> Ask needs { native.Sys } fails { Gone } {
+    if s.stage is .Tls { s.handshake(c)? }
+    let ask: Ask = .Nothing
+    while !(s.stage is .Tls | .Dead) {
+        let at = s.rx.len()
+        s.rx.resize(at + 32768, 0)
+        let n: i64 = 0
+        if s.tls != 0 { n = native.Sys.tls_read(s.tls, mut s.rx.slice_mut(at, at + 32768)) }
+        else { n = native.Sys.recv(s.fd, mut s.rx.slice_mut(at, at + 32768)) }
+        s.rx.truncate(at + if n > 0 { n.to_u64() } else { 0 })
+        if n > 0 {
+            ask = s.consume(ctx, c)?
+            if !(ask is .Nothing) { break }
+            continue
+        }
+        if s.tls != 0 && (n == -1 || n == -2) { break }
+        if s.tls == 0 && n == -11 { break }
+        fail Gone { why: if n == 0 || n == -3 { "client disconnected" } else { "read failed" } }
+    }
+    s.flush()?
+    ask
+}
+
+priv fn Session.handshake(mut s: Session, c: Config) needs { native.Sys } fails { Gone } {
+    let r = native.Sys.tls_handshake(s.tls)
+    s.want_write = r == -2
+    if r == -1 || r == -2 { return }
+    if r != 0 {
+        let e: Vec<u8> = Vec.zeroed_u8(256)
+        let n = native.Sys.tls_error(mut e.view_of_mut())
+        fail Gone { why: "TLS handshake failed ${std.text.from_utf8_lossy(e.view_of()[..n.to_u64()])}" }
+    }
+    if s.rdp.protocol == rdp.PROTO_NLA {
+        let k: Vec<u8> = Vec.zeroed_u8(4096)
+        let n = native.Sys.tls_pubkey(s.tls, 1, mut k.view_of_mut())
+        if n <= 0 { fail Gone { why: "no public key" } }
+        s.nla = .Some(rdp.NlaServer.new(c.user, c.password, c.name, k.view_of()[..n.to_u64()]))
+        s.stage = .Nla
+    } else {
+        s.rdp.secured()
+        s.stage = .Run
+    }
+}
+
+priv fn Session.consume(mut s: Session, ctx: u64, c: Config) -> Ask needs { native.Sys } fails { Gone } {
+    try {
+        while true {
+            if s.stage is .Nla {
+                let n = rdp.ts_len(s.rx)?
+                if n == 0 { return .Nothing }
+                let m = s.rx.view_range(0, n).to_vec()
+                s.rx.consume(n)
+                let random: Vec<u8> = Vec.zeroed_u8(8)
+                if native.Sys.random(mut random.view_of_mut()) != 0 { fail Gone { why: "no randomness" } }
+                let slot = std.mem.replace(mut s.nla, .None)
+                if move slot is .Some(a) {
+                    if a.step(m, random, native.Sys.unix_time().to_u64(), mut s.tx)? {
+                        s.rdp.secured()
+                        s.stage = .Run
+                    } else { s.nla = .Some(move a) }
+                }
+                continue
+            }
+            let n = rdp.frame_len(s.rx)?
+            if n == 0 { return .Nothing }
+            let m = s.rx.view_range(0, n).to_vec()
+            s.rx.consume(n)
+            let ev: Vec<rdp.Event> = []
+            s.rdp.feed(m, mut s.tx, mut ev)?
+            let ask: Ask = .Nothing
+            for e in move ev {
+                if e is .Upgrade { protocol: _ } {
+                    s.flush()?
+                    s.tls = native.Sys.tls_new(ctx, s.fd, 1, native.cstr(""))
+                    if s.tls == 0 { fail Gone { why: "TLS setup" } }
+                    s.stage = .Tls
+                    return .Nothing
+                }
+                if e is .Login { ask = .Login }
+                if e is .Bye { ask = .Closed }
+                s.queue.push(move e)
+            }
+            if !(ask is .Nothing) { return ask }
+        }
+        .Nothing
+    } catch {
+        rdp.Bad { what } => { fail Gone { why: "protocol error: $what" } }
+        rdp.Denied { user } => {
+            let _ = try s.flush()
+            dbg_line(c, "login refused for \"$user\" from ${s.peer}")
+            .Denied
+        }
+        Gone { why } => { fail Gone { why } }
+    }
+}
+pub fn dbg_line(c: Config, s: str) needs { native.Sys } {
+    if c.verbose { native.Sys.log(std.bytes.of_str("vmrdpd: $s\n")) }
+}
+
+/// Checks the credentials a TLS-only client sent. NLA clients were checked before this point.
+pub fn Session.password_ok(s: Session, c: Config) -> bool {
+    if c.open || s.rdp.protocol == rdp.PROTO_NLA { return true }
+    // Hash first so the comparison's timing says nothing about length.
+    let a = std.crypto.sha256(std.bytes.of_str("${s.rdp.peer.user}\0${s.rdp.peer.password}"))
+    let b = std.crypto.sha256(std.bytes.of_str("${c.user}\0${c.password}"))
+    std.crypto.ct_eq(a, b)
+}
+pub fn Session.refuse(mut s: Session, code: u32) { s.rdp.refuse(mut s.tx, code) }
+pub fn Session.kick(mut s: Session, code: u32) needs { native.Sys } {
+    s.rdp.refuse(mut s.tx, code)
+    let _ = try s.flush()
+}
+
+/// Lets the client in, with the desktop at the guest's current size.
+pub fn Session.admit(mut s: Session, c: Config, mut v: Vm) needs { native.Sys } {
+    s.admitted = true
+    s.rdp.width = v.frame.w.to_u16()
+    s.rdp.height = v.frame.h.to_u16()
+    v.resized = false
+    if c.resize && s.rdp.peer.width >= 200 && s.rdp.peer.height >= 200 {
+        v.request_size(s.rdp.peer.width.to_u32() & ~1, s.rdp.peer.height.to_u32() & ~1)
+    }
+    // Opening a hardware encoder takes a while, so do it while the client is still connecting.
+    if s.rdp.peer.gfx() { s.open_encoder(c, v.frame.pw, v.frame.ph) }
+    s.rdp.admit(mut s.tx)
+}
+
+fn Session.open_encoder(mut s: Session, c: Config, w: u64, h: u64) needs { native.Sys } {
+    if s.enc != 0 && s.enc_w == w && s.enc_h == h { return }
+    s.drop_encoder()
+    if s.enc_failed || c.encoder == "none" { return }
+    let kinds: Vec<i32> = match c.encoder {
+        "nvenc" => [1]
+        "vaapi" => [2]
+        "x264" => [3]
+        _ => [1, 2, 3]
+    }
+    for k in kinds {
+        let h264 = native.Sys.enc_open(k, w.to_i32(), h.to_i32(), c.fps.to_i32(), c.qp.to_i32(), native.cstr(c.device))
+        if h264 != 0 {
+            s.enc = h264
+            s.enc_kind = k
+            s.enc_w = w
+            s.enc_h = h
+            s.nv12 = Vec.zeroed_u8(w * h * 3 / 2)
+            s.unit = Vec.zeroed_u8(w * h * 3 / 2 + 65536)
+            s.fresh = true
+            dbg_line(c, "H.264 encoder: ${encoder_name(k)} at ${w}x${h}")
+            return
+        }
+    }
+    s.enc_failed = true
+    dbg_line(c, "no H.264 encoder opened; using lossless graphics only")
+}
+pub fn encoder_name(k: i32) -> str {
+    match k { 1 => "nvenc", 2 => "vaapi", 3 => "x264", _ => "none" }
+}
+
+/// Applies everything [[Session.pump]] queued to the machine.
+pub fn Session.apply(mut s: Session, c: Config, mut v: Vm, now: i64) needs { native.Sys } fails { Gone } {
+    let q = std.mem.replace(mut s.queue, [])
+    for e in move q {
+        try { s.on_event(move e, c, mut v, now)? } catch { rdp.Bad { what } => { fail Gone { why: "protocol error: $what" } } }
+    }
+}
+
+priv fn Session.on_event(mut s: Session, move e: rdp.Event, c: Config, mut v: Vm, now: i64) needs { native.Sys } fails { rdp.Bad } {
+    match move e {
+        .Ready => s.on_ready(c, mut v, now)
+        .Key { code, ext, up } => { if !c.view_only { s.on_key(code, ext, up, mut v) } }
+        .Unicode { code, up } => { if !up && !c.view_only { v.type_char(code.to_u32()) } }
+        .Mouse { flags, x, y } => { if !c.view_only { s.on_mouse(flags, x, y, mut v) } }
+        .MouseX { flags, x, y } => {
+            if !c.view_only {
+                s.move_to(x, y, mut v)
+                if flags & 1 != 0 { v.button(5, flags & 0x8000 != 0) }
+                if flags & 2 != 0 { v.button(6, flags & 0x8000 != 0) }
+            }
+        }
+        .MouseRel { flags, dx, dy } => {
+            if !c.view_only {
+                if dx != 0 || dy != 0 { v.nudge(dx.to_i32(), dy.to_i32()) }
+                buttons(flags, mut v)
+            }
+        }
+        .Sync { leds } => { if !c.view_only { v.want_leds(leds) } }
+        .Refresh => s.repaint(mut v)
+        .Output { on } => {
+            s.visible = on
+            if on { s.repaint(mut v) }
+        }
+        .FrameAck { id: _ } => {}
+        .Data { chan, data } => s.on_channel(chan, data, c, mut v, now)?
+        .Upgrade { .. } | .Login | .Bye => {}
+    }
+}
+
+fn Session.repaint(mut s: Session, mut v: Vm) {
+    v.frame.damage_all()
+    v.cursor_changed = true
+    s.fresh = true
+}
+
+priv fn Session.on_ready(mut s: Session, c: Config, mut v: Vm, now: i64) {
+    let again = s.resume
+    s.resume = false
+    s.active = true
+    s.repaint(mut v)
+    if again { return }
+    if s.rdp.find("drdynvc") is .Some(i) {
+        let d = rdp.Dvc.new(s.rdp.side, s.rdp.channels[i].id)
+        d.hello(mut s.tx)
+        s.dvc = .Some(move d)
+        if s.rdp.peer.gfx() { s.gfx_deadline = now + 2_000_000 }
+    }
+    if c.audio && s.rdp.find("rdpsnd") is .Some(i) {
+        s.snd_chan = .Some(i)
+        v.sound_changed = v.sound is .Some(_)
+    }
+    if c.clipboard && s.rdp.find("cliprdr") is .Some(i) {
+        s.clip_chan = .Some(i)
+        let o = std.bytes.Bytes.new()
+        s.clip.caps(mut o)
+        s.rdp.send(mut s.tx, i, o)
+        o.clear()
+        s.clip.monitor_ready(mut o)
+        s.rdp.send(mut s.tx, i, o)
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+priv fn Session.on_key(mut s: Session, code: u8, ext: u8, up: bool, mut v: Vm) {
+    let n = code.to_u32() & 0x7f
+    // Pause arrives as E1 1D followed by a bare 45.
+    if ext & 2 != 0 {
+        s.pause = true
+        v.key(0xc6, !up)
+        return
+    }
+    if s.pause {
+        s.pause = false
+        if n == 0x45 { return }
+    }
+    let k = if ext & 1 != 0 { n | 0x80 } else { n }
+    let bit: u8 = match k {
+        0x1d | 0x9d => 1
+        0x38 | 0xb8 => 2
+        _ => 0
+    }
+    s.mods = if up { s.mods & ~bit } else { s.mods | bit }
+    // Ctrl+Alt+V needs nothing in the guest: files arrive on a CD, text is typed.
+    let files = s.clip_files != 0 && v.can_insert()
+    if k == 0x2f && s.mods == 3 && !up && (files || s.clip_text != 0) {
+        v.release_all()
+        s.mods = 0
+        s.clip_ask(if files { .Files } else { .Type })
+        return
+    }
+    v.key(k, !up)
+}
+fn buttons(flags: u16, mut v: Vm) {
+    let down = flags & 0x8000 != 0
+    if flags & 0x1000 != 0 { v.button(0, down) }
+    if flags & 0x2000 != 0 { v.button(2, down) }
+    if flags & 0x4000 != 0 { v.button(1, down) }
+}
+priv fn Session.move_to(mut s: Session, x: u16, y: u16, mut v: Vm) {
+    let (px, py) = (x.to_i32(), y.to_i32())
+    if v.absolute { v.point(x.to_u32(), y.to_u32()) }
+    else {
+        // Steer from where the guest says its pointer is, if it says; otherwise from last time.
+        let fx = if v.guest_x >= 0 { v.guest_x } else if s.mouse_x >= 0 { s.mouse_x } else { px }
+        let fy = if v.guest_y >= 0 { v.guest_y } else if s.mouse_y >= 0 { s.mouse_y } else { py }
+        if px != fx || py != fy { v.nudge(px - fx, py - fy) }
+    }
+    s.mouse_x = px
+    s.mouse_y = py
+}
+priv fn Session.on_mouse(mut s: Session, flags: u16, x: u16, y: u16, mut v: Vm) {
+    if flags & 0x0600 != 0 {
+        let turn = (flags & 0xff).to_i32()
+        let back = flags & 0x0100 != 0
+        if back { turn = 256 - turn }
+        let clicks = std.num.clamp((turn + 60) / 120, 1, 10)
+        let which: u32 = if flags & 0x0200 != 0 { if back { 4 } else { 3 } } else if back { 7 } else { 8 }
+        for _ in 0..clicks.to_u32() { v.wheel(which) }
+        return
+    }
+    s.move_to(x, y, mut v)
+    buttons(flags, mut v)
+}
+
+// ---------------------------------------------------------------- channels
+
+priv fn Session.on_channel(mut s: Session, chan: u64, data: std.bytes.Bytes, c: Config, mut v: Vm, now: i64) needs { native.Sys } fails { rdp.Bad } {
+    if s.snd_chan == .Some(chan) {
+        let slot = std.mem.replace(mut s.snd, .None)
+        if move slot is .Some(a) {
+            let o = std.bytes.Bytes.new()
+            a.feed(data, mut o)?
+            if !o.is_empty() { s.rdp.send(mut s.tx, chan, o) }
+            s.snd = .Some(move a)
+        }
+        return
+    }
+    if s.clip_chan == .Some(chan) {
+        let o = std.bytes.Bytes.new()
+        let ev: Vec<rdp.ClipEvent> = []
+        s.clip.feed(data, mut o, mut ev)?
+        if !o.is_empty() { s.rdp.send(mut s.tx, chan, o) }
+        for e in move ev { s.on_clip(move e, c, mut v) }
+        return
+    }
+    if s.rdp.channels[chan].name != "drdynvc" { return }
+    let slot = std.mem.replace(mut s.dvc, .None)
+    let ev: Vec<rdp.DynEvent> = []
+    if move slot is .Some(d) {
+        let was = d.ready
+        d.feed(data, [], mut s.tx, mut ev)?
+        if d.ready && !was {
+            if s.rdp.peer.gfx() { s.gfx_id = d.open(mut s.tx, rdp.GFX_NAME) }
+            if c.resize { s.disp_id = d.open(mut s.tx, rdp.DISP_NAME) }
+        }
+        for e in ev {
+            match e {
+                .Opened { id } => {
+                    if id == s.disp_id {
+                        let o = std.bytes.Bytes.new()
+                        rdp.push_disp_caps(mut o)
+                        d.send(mut s.tx, id, o)
+                    }
+                }
+                .Refused { id } | .Closed { id } => {
+                    if id == s.gfx_id {
+                        s.gfx_id = 0
+                        s.gfx.ready = false
+                        s.gfx_deadline = 0
+                        s.repaint(mut v)
+                    }
+                }
+                .Data { id, data: body } => {
+                    if id == s.gfx_id {
+                        let o = std.bytes.Bytes.new()
+                        let before = s.gfx.last_ack
+                        let fresh = s.gfx.feed(body, s.enc != 0, mut o)?
+                        if s.gfx.last_ack != before {
+                            let dt = now - s.sent_at[(s.gfx.last_ack % 64).to_u64()]
+                            // The smallest round trip seen, forgetting slowly.
+                            s.rtt = if s.rtt == 0 || dt < s.rtt { dt } else { s.rtt + (dt - s.rtt) / 64 }
+                        }
+                        if fresh {
+                            dbg_line(c, "graphics pipeline ${std.text.show(s.gfx.version)} H.264 ${s.gfx.avc}")
+                            s.gfx.reset(mut o, v.frame.w, v.frame.h)
+                            s.repaint(mut v)
+                        }
+                        if !o.is_empty() {
+                            s.seg.clear()
+                            rdp.push_segmented(mut s.seg, o)
+                            d.send(mut s.tx, id, s.seg)
+                        }
+                    }
+                    if id == s.disp_id && c.resize {
+                        for m in rdp.parse_layout(body)? {
+                            if m.primary && m.w >= 200 && m.h >= 200 && m.w <= 8192 && m.h <= 8192 { v.request_size(m.w & ~1, m.h) }
+                        }
+                    }
+                }
+            }
+        }
+        s.dvc = .Some(move d)
+    }
+}
+
+priv fn Session.clip_ask(mut s: Session, why: ClipUse) {
+    let .Some(i) = s.clip_chan else { return }
+    let o = std.bytes.Bytes.new()
+    s.clip.ask(mut o, if why is .Files { s.clip_files } else { s.clip_text })
+    s.clip_asks.push(why)
+    s.rdp.send(mut s.tx, i, o)
+}
+priv fn Session.on_clip(mut s: Session, move e: rdp.ClipEvent, c: Config, mut v: Vm) needs { native.Sys } {
+    let .Some(i) = s.clip_chan else { return }
+    let o = std.bytes.Bytes.new()
+    match move e {
+        .Ready => {}
+        .Offer { text, files } => {
+            if !s.clip_ready {
+                s.clip_ready = true
+                s.clip.offer(mut o, s.guest_text, false)
+            }
+            s.clip_text = text
+            s.clip_files = files
+            if text != 0 { v.clip_grab() }
+        }
+        .Wanted { format } => {
+            if format == rdp.CF_UNICODE {
+                s.text_wanted = true
+                v.clip_fetch()
+            } else if format == rdp.CF_FILES {
+                let list = std.bytes.Bytes.new()
+                rdp.push_file_list(mut list, v.guest_files())
+                s.clip.give(mut o, true, list)
+            } else { s.clip.give(mut o, false, b"") }
+        }
+        .Got { ok, data } => {
+            match s.clip_asks.remove(0) ?? .Guest {
+                .Type => { if ok { for ch in rdp.clip_text(data).chars() { v.type_char(ch) } } }
+                .Guest => v.clip_give(if ok { rdp.clip_text(data) } else { "" })
+                .Files => { if ok { s.start_paste(data, c, mut v) } }
+            }
+        }
+        .WantRange { stream, index, size, offset, count } => {
+            if size {
+                let files = v.guest_files()
+                let known = index.to_u64() < files.len()
+                let n = std.bytes.Bytes.new()
+                n.push_u64_le(if known { files[index.to_u64()].size } else { 0 })
+                s.clip.give_range(mut o, stream, known, n)
+            } else { v.read_file(stream, index.to_u64(), offset, count.to_u64()) }
+        }
+        .GotRange { stream, ok, data } => s.on_paste_data(stream, ok, data, c, mut v)
+    }
+    if !o.is_empty() { s.rdp.send(mut s.tx, i, o) }
+}
+
+/// Handles what the guest did: clipboard changes and sound.
+pub fn Session.on_vm(mut s: Session, mut v: Vm, now: i64) needs { native.Sys } {
+    if !s.active { return }
+    let events = std.mem.replace(mut v.events, [])
+    for e in move events {
+        let o = std.bytes.Bytes.new()
+        match move e {
+            .ClipOffer => {
+                s.guest_text = true
+                if s.clip_ready { s.clip.offer(mut o, true, false) }
+                if s.clip.peer_files && v.has_agent() {
+                    s.probing = true
+                    v.clip_fetch()
+                }
+            }
+            .ClipCleared => {
+                s.guest_text = false
+                if s.clip_ready { s.clip.offer(mut o, false, false) }
+            }
+            .ClipWanted => { if s.clip_text == 0 { v.clip_give("") } else { s.clip_ask(.Guest) } }
+            .ClipText { text } => {
+                if s.text_wanted {
+                    s.text_wanted = false
+                    s.clip.give_text(mut o, text)
+                }
+                if s.probing {
+                    s.probing = false
+                    v.probe_files(text)
+                }
+            }
+            .ClipFiles => { if s.clip_ready { s.clip.offer(mut o, true, true) } }
+            .FileRange { stream, ok, data } => s.clip.give_range(mut o, stream, ok, data)
+        }
+        if s.clip_chan is .Some(i) && !o.is_empty() { s.rdp.send(mut s.tx, i, o) }
+    }
+    let .Some(i) = s.snd_chan else {
+        v.pcm.clear()
+        return
+    }
+    if v.sound_changed {
+        v.sound_changed = false
+        if v.sound is .Some(f) {
+            let a = rdp.SoundServer.new(f)
+            let o = std.bytes.Bytes.new()
+            a.hello(mut o)
+            s.rdp.send(mut s.tx, i, o)
+            s.snd = .Some(move a)
+            v.pcm.clear()
+        }
+    }
+    let slot = std.mem.replace(mut s.snd, .None)
+    if move slot is .Some(a) {
+        let frame = (a.format.channels * 2).to_u64()
+        let n = v.pcm.len() / frame * frame
+        // About 10 ms per block keeps latency low without flooding the link.
+        if a.index is .Some(_) && n >= (a.format.rate / 100).to_u64() * frame {
+            // A client that stopped acknowledging has a full buffer; drop rather than lag.
+            if a.in_flight < 40 && s.backlog() < 2 << 20 {
+                let at: u64 = 0
+                while at < n {
+                    let k = std.num.min(n - at, 32768 / frame * frame)
+                    if k < 8 { break }
+                    let o = std.bytes.Bytes.new()
+                    let cut = a.wave(v.pcm.view_range(at, at + k), (now / 1000).to_u32(), mut o)
+                    s.rdp.send(mut s.tx, i, o.view_range(0, cut))
+                    if cut < o.len() { s.rdp.send(mut s.tx, i, o.view_range(cut, o.len())) }
+                    at += k
+                }
+            }
+            v.pcm.consume(n)
+        }
+        s.snd = .Some(move a)
+    } else { v.pcm.clear() }
+}

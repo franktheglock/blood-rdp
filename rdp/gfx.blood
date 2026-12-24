@@ -1,0 +1,244 @@
+/// The graphics pipeline channel (MS-RDPEGFX), server side, and what both ends share.
+namespace rdp
+
+pub const GFX_NAME: str = "Microsoft::Windows::RDS::Graphics"
+
+pub const C_RAW: u16 = 0
+pub const C_CLEAR: u16 = 8
+pub const C_PLANAR: u16 = 10
+pub const C_AVC420: u16 = 11
+pub const C_AVC444: u16 = 14
+pub const C_AVC444V2: u16 = 15
+
+pub const GX_WIRE1: u16 = 1
+pub const GX_WIRE2: u16 = 2
+pub const GX_FILL: u16 = 4
+pub const GX_COPY: u16 = 5
+pub const GX_TO_CACHE: u16 = 6
+pub const GX_FROM_CACHE: u16 = 7
+pub const GX_EVICT: u16 = 8
+pub const GX_CREATE: u16 = 9
+pub const GX_DELETE: u16 = 10
+pub const GX_START: u16 = 11
+pub const GX_END: u16 = 12
+pub const GX_ACK: u16 = 13
+pub const GX_RESET: u16 = 14
+pub const GX_MAP: u16 = 15
+pub const GX_ADVERTISE: u16 = 18
+pub const GX_CONFIRM: u16 = 19
+
+/// Starts a graphics message; [[gx_end]] fills in its length.
+pub fn gx_begin(mut o: std.bytes.Bytes, cmd: u16) -> u64 {
+    let at = o.len()
+    o.push_u16_le(cmd)
+    o.push_u16_le(0)
+    o.push_u32_le(0)
+    at
+}
+pub fn gx_end(mut o: std.bytes.Bytes, at: u64) {
+    let n = o.len() - at
+    o.put_u32_le(at + 4, n.to_u32())
+}
+fn push_rect(mut o: std.bytes.Bytes, r: Rect) {
+    o.push_u16_le(r.x0.to_u16())
+    o.push_u16_le(r.y0.to_u16())
+    o.push_u16_le(r.x1.to_u16())
+    o.push_u16_le(r.y1.to_u16())
+}
+
+/// Wraps graphics messages in RDP_SEGMENTED_DATA without compressing them.
+pub fn push_segmented(mut o: std.bytes.Bytes, d: [u8]) {
+    if d.len() <= 65535 {
+        o.push_bytes(b"\xe0\x04")
+        o.push_bytes(d)
+        return
+    }
+    let n = (d.len() + 65534) / 65535
+    o.push_byte(0xe1)
+    o.push_u16_le(n.to_u16())
+    o.push_u32_le(d.len().to_u32())
+    let at: u64 = 0
+    while at < d.len() {
+        let k = std.num.min(d.len() - at, 65535)
+        o.push_u32_le((k + 1).to_u32())
+        o.push_byte(0x04)
+        o.push_bytes(d[at..at + k])
+        at += k
+    }
+}
+
+/// What the client's graphics channel agreed to.
+pub struct GfxServer {
+    pub version: u32
+    pub avc: bool
+    pub ready: bool
+    /// Frames sent but not yet acknowledged.
+    pub in_flight: u64
+    pub last_ack: u32
+    pub next_frame: u32
+    /// The client asked not to be throttled by acknowledgements.
+    pub no_ack: bool
+    priv surface: u16
+}
+pub fn GfxServer.new() -> GfxServer {
+    GfxServer { version: 0, avc: false, ready: false, in_flight: 0, last_ack: 0, next_frame: 1, no_ack: false, surface: 0 }
+}
+
+/// Handles messages from the client. Replies go to `o`. True when capabilities were (re)negotiated,
+/// after which the server must send [[GfxServer.reset]] and a full picture.
+pub fn GfxServer.feed(mut g: GfxServer, d: [u8], allow_avc: bool, mut o: std.bytes.Bytes) -> bool fails { Bad } {
+    let r = In.new(d)
+    let fresh = false
+    while r.left() >= 8 {
+        let cmd = r.u16()?
+        r.skip(2)?
+        let n = r.u32()?.to_u64()
+        if n < 8 { fail Bad { what: "graphics message length" } }
+        let b = In.new(r.take(n - 8)?)
+        match cmd {
+            GX_ADVERTISE => {
+                let count = b.u16()?
+                let best: u32 = 0
+                let flags: u32 = 0
+                for _ in 0..count {
+                    let v = b.u32()?
+                    let m = b.u32()?.to_u64()
+                    let q = In.new(b.take(m)?)
+                    let f: u32 = if m >= 4 { q.u32()? } else { 0 }
+                    // 10.1 carries no flags; every other known version does.
+                    let known = v == 0x80004 || v == 0x80105 || (v >= 0xa0002 && v <= 0xa0701 && v != 0xa0100)
+                    if known && v > best {
+                        best = v
+                        flags = f
+                    }
+                }
+                if best == 0 { fail Bad { what: "graphics capabilities" } }
+                g.version = best
+                let has = if best >= 0xa0002 { flags & 0x20 == 0 } else { best == 0x80105 && flags & 0x10 != 0 }
+                g.avc = has && allow_avc
+                g.ready = true
+                g.in_flight = 0
+                g.no_ack = false
+                let at = gx_begin(mut o, GX_CONFIRM)
+                o.push_u32_le(best)
+                o.push_u32_le(4)
+                o.push_u32_le(flags)
+                gx_end(mut o, at)
+                fresh = true
+            }
+            GX_ACK => {
+                let depth = b.u32()?
+                g.last_ack = b.u32()?
+                g.no_ack = depth == 0xffffffff
+                let sent = g.next_frame.wrapping_sub(1)
+                g.in_flight = std.num.min(sent.wrapping_sub(g.last_ack).to_u64(), g.in_flight)
+            }
+            _ => {}
+        }
+    }
+    fresh
+}
+
+/// Creates a surface of the desktop's size and shows it.
+pub fn GfxServer.reset(mut g: GfxServer, mut o: std.bytes.Bytes, w: u64, h: u64) {
+    if g.surface != 0 {
+        let d = gx_begin(mut o, GX_DELETE)
+        o.push_u16_le(g.surface)
+        gx_end(mut o, d)
+    }
+    g.surface = if g.surface >= 1000 { 1 } else { g.surface + 1 }
+    let a = gx_begin(mut o, GX_RESET)
+    o.push_u32_le(w.to_u32())
+    o.push_u32_le(h.to_u32())
+    o.push_u32_le(1)
+    o.push_u32_le(0)
+    o.push_u32_le(0)
+    o.push_u32_le((w - 1).to_u32())
+    o.push_u32_le((h - 1).to_u32())
+    o.push_u32_le(1)
+    o.resize(a + 340, 0)
+    gx_end(mut o, a)
+    let b = gx_begin(mut o, GX_CREATE)
+    o.push_u16_le(g.surface)
+    o.push_u16_le(w.to_u16())
+    o.push_u16_le(h.to_u16())
+    o.push_byte(0x20)
+    gx_end(mut o, b)
+    let c = gx_begin(mut o, GX_MAP)
+    o.push_u16_le(g.surface)
+    o.push_u16_le(0)
+    o.push_u32_le(0)
+    o.push_u32_le(0)
+    gx_end(mut o, c)
+}
+
+pub fn GfxServer.begin_frame(mut g: GfxServer, mut o: std.bytes.Bytes, ms: u32) {
+    let at = gx_begin(mut o, GX_START)
+    let s = ms / 1000
+    o.push_u32_le((ms % 1000) | ((s % 60) << 10) | ((s / 60 % 60) << 16) | ((s / 3600 % 24) << 22))
+    o.push_u32_le(g.next_frame)
+    gx_end(mut o, at)
+}
+pub fn GfxServer.end_frame(mut g: GfxServer, mut o: std.bytes.Bytes) {
+    let at = gx_begin(mut o, GX_END)
+    o.push_u32_le(g.next_frame)
+    gx_end(mut o, at)
+    g.next_frame = g.next_frame.wrapping_add(1)
+    g.in_flight += 1
+}
+/// Starts a bitmap command. Append the bitmap, then call [[GfxServer.end_wire]].
+pub fn GfxServer.begin_wire(g: GfxServer, mut o: std.bytes.Bytes, codec: u16, r: Rect) -> u64 {
+    let at = gx_begin(mut o, GX_WIRE1)
+    o.push_u16_le(g.surface)
+    o.push_u16_le(codec)
+    o.push_byte(0x20)
+    push_rect(mut o, r)
+    o.push_u32_le(0)
+    at
+}
+pub fn GfxServer.end_wire(_g: GfxServer, mut o: std.bytes.Bytes, at: u64) {
+    let n = o.len() - at - 25
+    o.put_u32_le(at + 21, n.to_u32())
+    gx_end(mut o, at)
+}
+pub fn GfxServer.fill(g: GfxServer, mut o: std.bytes.Bytes, color: u32, rects: [Rect]) {
+    let at = gx_begin(mut o, GX_FILL)
+    o.push_u16_le(g.surface)
+    o.push_u32_le(color | 0xff000000)
+    o.push_u16_le(rects.len().to_u16())
+    for r in rects { push_rect(mut o, r) }
+    gx_end(mut o, at)
+}
+/// Moves `src` so its corner lands at (`x`, `y`), which is how scrolling costs a few bytes.
+pub fn GfxServer.move_rect(g: GfxServer, mut o: std.bytes.Bytes, src: Rect, x: u64, y: u64) {
+    let at = gx_begin(mut o, GX_COPY)
+    o.push_u16_le(g.surface)
+    o.push_u16_le(g.surface)
+    push_rect(mut o, src)
+    o.push_u16_le(1)
+    o.push_u16_le(x.to_u16())
+    o.push_u16_le(y.to_u16())
+    gx_end(mut o, at)
+}
+/// An H.264 access unit covering the whole surface, of which `rects` changed.
+pub fn GfxServer.avc420(g: GfxServer, mut o: std.bytes.Bytes, w: u64, h: u64, rects: [Rect], qp: u8, h264: [u8]) {
+    let at = g.begin_wire(mut o, C_AVC420, Rect { x0: 0, y0: 0, x1: w, y1: h })
+    o.push_u32_le(rects.len().to_u32())
+    for r in rects { push_rect(mut o, r) }
+    for _ in rects {
+        o.push_byte(qp & 0x3f)
+        o.push_byte(100)
+    }
+    o.push_bytes(h264)
+    g.end_wire(mut o, at)
+}
+
+test "graphics capabilities pick the newest version and honour AVC flags" {
+    let g = GfxServer.new()
+    let o = std.bytes.Bytes.new()
+    // 8.1 with AVC420, then 10.7 with AVC disabled.
+    let m = b"\x12\x00\x00\x00\x22\x00\x00\x00\x02\x00\x05\x01\x08\x00\x04\x00\x00\x00\x10\x00\x00\x00\x01\x07\x0a\x00\x04\x00\x00\x00\x20\x00\x00\x00"
+    assert g.feed(m, true, mut o)?
+    assert g.version == 0xa0701 && !g.avc
+    assert o.len() == 20
+}

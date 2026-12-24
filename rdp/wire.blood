@@ -1,0 +1,190 @@
+/// Bounds-checked reading, and the few encodings every layer shares.
+namespace rdp
+
+/// A PDU this library refuses. `what` names the field or rule that failed.
+@derive(Show, Eq)
+pub struct Bad { pub what: str }
+
+/// A read cursor over borrowed bytes. Every read fails with [[Bad]] past the end.
+@derive(Copy)
+pub struct In {
+    pub d: [u8]
+    pub at: u64
+}
+
+pub fn In.new(d: [u8]) -> In from { d } { In { d, at: 0 } }
+@inline
+pub fn In.left(r: In) -> u64 { r.d.len() - r.at }
+@inline
+priv fn In.need(r: In, n: u64) fails { Bad } {
+    if n > r.d.len() - r.at { fail Bad { what: "truncated" } }
+}
+@inline
+pub fn In.u8(mut r: In) -> u8 fails { Bad } {
+    r.need(1)?
+    let v = r.d[r.at]
+    r.at += 1
+    v
+}
+@inline
+pub fn In.u16(mut r: In) -> u16 fails { Bad } {
+    r.need(2)?
+    let v = std.bytes.load_u16_le(r.d, r.at)
+    r.at += 2
+    v
+}
+@inline
+pub fn In.u16be(mut r: In) -> u16 fails { Bad } {
+    r.need(2)?
+    let v = std.bytes.load_u16_be(r.d, r.at)
+    r.at += 2
+    v
+}
+@inline
+pub fn In.u32(mut r: In) -> u32 fails { Bad } {
+    r.need(4)?
+    let v = std.bytes.load_u32_le(r.d, r.at)
+    r.at += 4
+    v
+}
+@inline
+pub fn In.u32be(mut r: In) -> u32 fails { Bad } {
+    r.need(4)?
+    let v = std.bytes.load_u32_be(r.d, r.at)
+    r.at += 4
+    v
+}
+@inline
+pub fn In.u64(mut r: In) -> u64 fails { Bad } {
+    r.need(8)?
+    let v = std.bytes.load_u64_le(r.d, r.at)
+    r.at += 8
+    v
+}
+pub fn In.i16(mut r: In) -> i16 fails { Bad } { r.u16()?.to_i16() }
+pub fn In.i32(mut r: In) -> i32 fails { Bad } { r.u32()?.to_i32() }
+pub fn In.skip(mut r: In, n: u64) fails { Bad } {
+    r.need(n)?
+    r.at += n
+}
+pub fn In.take(mut r: In, n: u64) -> [u8] from { r } fails { Bad } {
+    r.need(n)?
+    let from = r.at
+    r.at += n
+    r.d[from..from + n]
+}
+pub fn In.rest(mut r: In) -> [u8] from { r } {
+    let from = r.at
+    r.at = r.d.len()
+    r.d[from..]
+}
+
+/// Appends `s` as UTF-16LE without a terminator.
+pub fn push_utf16(mut o: std.bytes.Bytes, s: str) {
+    for c in s.chars() {
+        if c >= 0x10000 {
+            let v = c - 0x10000
+            o.push_u16_le((0xd800 + (v >> 10)).to_u16())
+            o.push_u16_le((0xdc00 + (v & 0x3ff)).to_u16())
+        } else {
+            o.push_u16_le(c.to_u16())
+        }
+    }
+}
+
+pub fn utf16(s: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    push_utf16(mut o, s)
+    o
+}
+
+/// Decodes UTF-16LE up to the first NUL. Lone surrogates become U+FFFD.
+pub fn from_utf16(d: [u8]) -> str {
+    let o = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 2 <= d.len() {
+        let c = std.bytes.load_u16_le(d, i).to_u32()
+        i += 2
+        if c == 0 { break }
+        if c >= 0xd800 && c < 0xdc00 && i + 2 <= d.len() {
+            let lo = std.bytes.load_u16_le(d, i).to_u32()
+            if lo >= 0xdc00 && lo < 0xe000 {
+                i += 2
+                o.push_scalar(0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00))
+                continue
+            }
+        }
+        if c >= 0xd800 && c < 0xe000 { o.push_scalar(0xfffd) } else { o.push_scalar(c) }
+    }
+    std.text.from_utf8_lossy(o)
+}
+
+pub fn ascii_lower(d: [u8]) -> str {
+    let o = std.bytes.Bytes.with_capacity(d.len())
+    for c in d { o.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(o)
+}
+
+/// Fixed-width UTF-16LE field of `n` bytes, always NUL-terminated.
+pub fn push_utf16_fixed(mut o: std.bytes.Bytes, s: str, n: u64) {
+    let from = o.len()
+    push_utf16(mut o, s)
+    if o.len() - from > n - 2 { o.truncate(from + n - 2) }
+    o.resize(from + n, 0)
+}
+
+/// Splits one message off `d`: its whole length, or 0 when more bytes are needed.
+/// Slow-path messages start with TPKT version 3; anything else is fast-path.
+pub fn frame_len(d: [u8]) -> u64 fails { Bad } {
+    if d.len() < 2 { return 0 }
+    let n: u64 = 0
+    if d[0] == 3 {
+        if d.len() < 4 { return 0 }
+        n = std.bytes.load_u16_be(d, 2).to_u64()
+        if n < 7 { fail Bad { what: "tpkt length" } }
+    } else {
+        if d[0] & 3 != 0 { fail Bad { what: "message type" } }
+        n = d[1].to_u64()
+        if n & 0x80 != 0 {
+            if d.len() < 3 { return 0 }
+            n = ((n & 0x7f) << 8) | d[2].to_u64()
+        }
+        if n < 3 { fail Bad { what: "fast-path length" } }
+    }
+    if d.len() < n { 0 } else { n }
+}
+
+/// Starts a TPKT + X.224 data message; [[end_tpkt]] fills in the length.
+pub fn begin_tpkt(mut o: std.bytes.Bytes) -> u64 {
+    let at = o.len()
+    o.push_bytes(b"\x03\x00\x00\x00\x02\xf0\x80")
+    at
+}
+pub fn end_tpkt(mut o: std.bytes.Bytes, at: u64) {
+    let n = o.len() - at
+    o.put_u16_be(at + 2, n.to_u16())
+}
+
+/// Strips the TPKT and X.224 data headers.
+pub fn tpkt_body(d: [u8]) -> In from { d } fails { Bad } {
+    let r = In.new(d)
+    r.skip(4)?
+    let li = r.u8()?
+    let code = r.u8()?
+    if li != 2 || code != 0xf0 { fail Bad { what: "x224 data" } }
+    r.skip(1)?
+    r
+}
+
+test "UTF-16 survives a round trip" {
+    let s = "h\u{e9}llo \u{1f600}"
+    assert from_utf16(utf16(s)) == s
+}
+
+test "frame lengths" {
+    assert frame_len(b"\x03\x00\x00\x08abcd")? == 8
+    assert frame_len(b"\x03\x00\x00\x09abcd")? == 0
+    assert frame_len(b"\x04\x04ab")? == 4
+    assert frame_len(b"\x04\x80\x05ab")? == 5
+    assert (try frame_len(b"\x05\x04ab")).is_err()
+}

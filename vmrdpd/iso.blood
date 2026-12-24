@@ -1,0 +1,318 @@
+/// A CD image (ISO 9660 with Joliet names) for handing files to a guest that runs no agent.
+/// Only the metadata is built here; file contents go straight to their place in the image.
+namespace vmrdpd
+
+pub struct Iso {
+    /// Everything before the first file.
+    pub head: std.bytes.Bytes
+    /// Where each input file's contents belong, in bytes.
+    pub offsets: Vec<u64>
+    pub total: u64
+}
+
+const NONE: u64 = std.u64.MAX
+const SECTOR: u64 = 2048
+
+struct Node {
+    name: str
+    /// The upper-case 8.3 name for readers without Joliet.
+    short: str
+    dir: bool
+    parent: u64
+    file: u64
+    size: u64
+    kids: Vec<u64>
+    /// Location per tree: plain first, Joliet second.
+    at: [u64; 2]
+    len: [u64; 2]
+    number: [u64; 2]
+}
+fn Node.new(name: str, dir: bool, parent: u64) -> Node {
+    Node { name: name.clone(), short: "", dir, parent, file: NONE, size: 0, kids: [], at: [0; 2], len: [0; 2], number: [0; 2] }
+}
+
+fn utf16be(s: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let n: u32 = c
+        if n > 0xffff {
+            let m = n - 0x10000
+            o.push_u16_be((0xd800 + (m >> 10)).to_u16())
+            o.push_u16_be((0xdc00 + (m & 0x3ff)).to_u16())
+        } else { o.push_u16_be(n.to_u16()) }
+    }
+    o
+}
+/// Joliet forbids a few characters and very long names. The extension survives shortening.
+fn joliet_name(s: str) -> str {
+    let t = ""
+    for c in s.chars() { t.push_char(if c < 32 || c == '*' || c == ':' || c == ';' || c == '?' || c == '\\' { std.text.Char('_') } else { c }) }
+    if utf16be(t).len() <= 200 { return t }
+    let dot = t.rfind(".") ?? t.len()
+    let ext = if t.len() - dot <= 10 { t[dot..].clone() } else { "" }
+    let out = ""
+    let room = 200 - utf16be(ext).len()
+    let used: u64 = 0
+    for c in t.chars() {
+        used += if c > 0xffff { 4 } else { 2 }
+        if used > room { break }
+        out.push_char(c)
+    }
+    "$out$ext"
+}
+/// Up to `most` letters and digits of `t`, upper-cased.
+fn plain_part(t: str, most: u64) -> str {
+    let o = ""
+    for c in t.chars() {
+        if o.len() >= most { break }
+        if c >= 'a' && c <= 'z' { o.push_char(std.text.Char(c - 32)) }
+        else if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { o.push_char(c) }
+    }
+    o
+}
+fn plain_name(s: str, n: u64, many: bool) -> str {
+    let dot = s.rfind(".") ?? s.len()
+    let num = "$n"
+    let pad = if many { 8 } else { 4 }
+    while num.len() < pad { num = "0$num" }
+    let stem = if many { "" } else { plain_part(s[..dot], 4) }
+    let ext = if dot < s.len() { plain_part(s[dot + 1..], 3) } else { "" }
+    if ext.is_empty() { "$stem$num" } else { "$stem$num.$ext" }
+}
+fn node_id(n: Node, tree: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    if tree == 1 {
+        o.push_bytes(utf16be(n.name))
+        if !n.dir { o.push_bytes(b"\x00;\x001") }
+    } else {
+        o.push_str(n.short)
+        if !n.dir { o.push_str(if n.short.contains(".") { ";1" } else { ".;1" }) }
+    }
+    o
+}
+fn both32(mut o: std.bytes.Bytes, v: u64) {
+    o.push_u32_le(v.to_u32())
+    o.push_u32_be(v.to_u32())
+}
+fn both16(mut o: std.bytes.Bytes, v: u64) {
+    o.push_u16_le(v.to_u16())
+    o.push_u16_be(v.to_u16())
+}
+fn record_len(id: u64) -> u64 { (33 + id + 1) / 2 * 2 }
+
+/// Year, month and day of a Unix time.
+pub fn civil(unix: i64) -> (i64, i64, i64) {
+    let z = unix / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn record(mut o: std.bytes.Bytes, id: [u8], at: u64, len: u64, dir: bool, now: i64) {
+    let n = record_len(id.len())
+    let end = o.len() + n
+    o.push_byte(n.to_u8())
+    o.push_byte(0)
+    both32(mut o, at)
+    both32(mut o, len)
+    let (y, m, d) = civil(now)
+    let s = now % 86400
+    for x in [y - 1900, m, d, s / 3600, s / 60 % 60, s % 60, 0] { o.push_byte(x.to_u8()) }
+    o.push_byte(if dir { 2 } else { 0 })
+    o.push_byte(0)
+    o.push_byte(0)
+    both16(mut o, 1)
+    o.push_byte(id.len().to_u8())
+    o.push_bytes(id)
+    o.resize(end, 0)
+}
+fn sector_pad(mut o: std.bytes.Bytes) { o.resize((o.len() + SECTOR - 1) / SECTOR * SECTOR, 0) }
+
+/// Children of `d` in the order their directory lists them.
+fn sorted_kids(ns: [Node], d: u64, tree: u64) -> Vec<u64> {
+    let v = ns[d].kids.clone()
+    v.sort_by(|a, b| node_id(ns[a], tree).view_of().cmp(node_id(ns[b], tree).view_of()))
+    v
+}
+
+/// Lays out an image holding `files`, whose names use `/` between folders.
+pub fn iso_layout(files: [rdp.ClipFile], label: str, now: i64) -> Iso {
+    let ns: Vec<Node> = [Node.new("", true, 0)]
+    let index: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let at: u64 = 0
+        let path = ""
+        let parts: Vec<str> = []
+        for p in files[i].name.split("/") { parts.push(p.clone()) }
+        for k in 0..parts.len() {
+            path = "$path/${parts[k]}"
+            let leaf = k + 1 == parts.len()
+            if index.lookup(path) is .Some(j) {
+                at = j
+                continue
+            }
+            let j = ns.len()
+            ns.push(Node.new(joliet_name(parts[k]), !leaf || files[i].dir, at))
+            if leaf && !files[i].dir {
+                ns[j].file = i
+                ns[j].size = files[i].size
+            }
+            ns[at].kids.push(j)
+            index.insert(path.clone(), j)
+            at = j
+        }
+    }
+    for i in 1..ns.len() {
+        let short = plain_name(ns[i].name, i, ns.len() > 9999)
+        ns[i].short = move short
+    }
+
+    // Folders breadth first, which is also the order path tables need.
+    let orders: Vec<Vec<u64>> = []
+    let table: [u64; 2] = [0; 2]
+    for tree in 0..2u64 {
+        let order: Vec<u64> = [0]
+        let k: u64 = 0
+        while k < order.len() {
+            let d = order[k]
+            ns[d].number[tree] = k + 1
+            let size: u64 = 68
+            for j in sorted_kids(ns, d, tree) {
+                let id = node_id(ns[j], tree).len()
+                let r = record_len(id)
+                if size % SECTOR + r > SECTOR { size = (size + SECTOR - 1) / SECTOR * SECTOR }
+                size += r
+                if ns[j].dir { order.push(j) }
+            }
+            ns[d].len[tree] = (size + SECTOR - 1) / SECTOR * SECTOR
+            let own = if d == 0 { 1 } else { node_id(ns[d], tree).len() }
+            table[tree] += 8 + (own + 1) / 2 * 2
+            k += 1
+        }
+        orders.push(move order)
+    }
+    let next: u64 = 19
+    let tables: [u64; 4] = [0; 4]
+    for t in 0..4u64 {
+        tables[t] = next
+        next += (table[t / 2] + SECTOR - 1) / SECTOR
+    }
+    for tree in 0..2u64 {
+        for d in orders[tree] {
+            ns[d].at[tree] = next
+            next += ns[d].len[tree] / SECTOR
+        }
+    }
+    let offsets: Vec<u64> = Vec.filled(files.len(), 0)
+    let head_end = next
+    for i in 1..ns.len() {
+        if ns[i].dir { continue }
+        // Empty files own no sector; point them at the end of the metadata.
+        ns[i].at = [if ns[i].size == 0 { head_end } else { next }; 2]
+        offsets[ns[i].file] = next * SECTOR
+        next += (ns[i].size + SECTOR - 1) / SECTOR
+    }
+    let total = std.num.max(next, head_end + 1)
+
+    let o = std.bytes.Bytes.zeroed(16 * SECTOR)
+    for tree in 0..2u64 { descriptor(mut o, ns[0], tree, total, table[tree], tables, label, now) }
+    o.push_bytes(b"\xffCD001\x01")
+    sector_pad(mut o)
+    for t in 0..4u64 {
+        let tree = t / 2
+        for d in orders[tree] {
+            let id = node_id(ns[d], tree)
+            if d == 0 { id.push_byte(0) }
+            o.push_byte(id.len().to_u8())
+            o.push_byte(0)
+            let (at, up) = (ns[d].at[tree].to_u32(), ns[ns[d].parent].number[tree].to_u16())
+            if t % 2 == 0 {
+                o.push_u32_le(at)
+                o.push_u16_le(up)
+            } else {
+                o.push_u32_be(at)
+                o.push_u16_be(up)
+            }
+            o.push_bytes(id)
+            if id.len() % 2 == 1 { o.push_byte(0) }
+        }
+        sector_pad(mut o)
+    }
+    for tree in 0..2u64 {
+        for d in orders[tree] {
+            let up = ns[d].parent
+            record(mut o, b"\x00", ns[d].at[tree], ns[d].len[tree], true, now)
+            record(mut o, b"\x01", ns[up].at[tree], ns[up].len[tree], true, now)
+            for j in sorted_kids(ns, d, tree) {
+                let id = node_id(ns[j], tree)
+                if o.len() % SECTOR + record_len(id.len()) > SECTOR { sector_pad(mut o) }
+                record(mut o, id, ns[j].at[tree], if ns[j].dir { ns[j].len[tree] } else { ns[j].size }, ns[j].dir, now)
+            }
+            sector_pad(mut o)
+        }
+    }
+    Iso { head: move o, offsets, total: total * SECTOR }
+}
+
+fn field(mut o: std.bytes.Bytes, s: str, n: u64, wide: bool) {
+    let from = o.len()
+    if wide {
+        for c in s.chars() { if o.len() - from + 2 <= n { o.push_u16_be(c.to_u16()) } }
+        while o.len() - from + 2 <= n { o.push_u16_be(32) }
+        o.resize(from + n, 0)
+    } else {
+        for c in s.chars() { if o.len() - from < n { o.push_byte(c.to_u8()) } }
+        o.resize(from + n, 32)
+    }
+}
+fn descriptor(mut o: std.bytes.Bytes, root: Node, tree: u64, total: u64, table: u64, tables: [u64; 4], label: str, now: i64) {
+    let wide = tree == 1
+    let start = o.len()
+    o.push_byte(if wide { 2 } else { 1 })
+    o.push_bytes(b"CD001\x01\x00")
+    field(mut o, "", 32, wide)
+    field(mut o, label, 32, wide)
+    o.resize(start + 80, 0)
+    both32(mut o, total)
+    if wide { o.push_bytes(b"%/E") }
+    o.resize(start + 120, 0)
+    both16(mut o, 1)
+    both16(mut o, 1)
+    both16(mut o, SECTOR)
+    both32(mut o, table)
+    o.push_u32_le(tables[tree * 2].to_u32())
+    o.push_u32_le(0)
+    o.push_u32_be(tables[tree * 2 + 1].to_u32())
+    o.push_u32_le(0)
+    record(mut o, b"\x00", root.at[tree], root.len[tree], true, now)
+    for _ in 0..4u64 { field(mut o, "", 128, wide) }
+    for _ in 0..3u64 { field(mut o, "", 37, wide) }
+    for _ in 0..4u64 {
+        o.push_bytes(b"0000000000000000")
+        o.push_byte(0)
+    }
+    o.push_byte(1)
+    o.resize(start + SECTOR, 0)
+}
+
+test "dates" {
+    assert civil(0) == (1970, 1, 1)
+    assert civil(1709164800) == (2024, 2, 29)
+    assert civil(1766534400) == (2025, 12, 24)
+}
+fn sample(name: str, size: u64) -> rdp.ClipFile { rdp.ClipFile { name: name.clone(), size, dir: false } }
+test "image layout keeps contents apart and names short" {
+    let i = iso_layout([sample("a.txt", 1), sample("d/b.txt", 5000), sample("d/e/c.txt", 0)], "FILES", 0)
+    assert i.head.len() % 2048 == 0
+    assert i.offsets[0] == i.head.len()
+    assert i.offsets[1] == i.offsets[0] + 2048
+    assert i.total == i.offsets[1] + 3 * 2048
+    assert plain_name("Read Me.text", 7, false) == "READ0007.TEX"
+    let long = "x"
+    for _ in 0..8 { long = "$long$long" }
+    assert joliet_name("$long.html").ends_with(".html") && joliet_name("$long.html").len() == 100
+}

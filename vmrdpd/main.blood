@@ -1,0 +1,376 @@
+/// `vmrdpd`: an RDP server for the console of one QEMU virtual machine.
+namespace vmrdpd
+
+const USAGE: str = """
+vmrdpd - RDP access to a QEMU virtual machine's console
+
+usage: vmrdpd (--qmp PATH | --bus ADDRESS) --user NAME --password-file FILE [options]
+
+QEMU connection:
+  --qmp PATH            QMP socket of a machine started with -display dbus,p2p=yes
+  --agent PATH          guest agent socket; lets clients paste files copied in the guest
+  --bus ADDRESS         D-Bus address of a machine started with -display dbus,addr=ADDRESS
+  --console N           console number (default 0)
+
+listening:
+  --listen [HOST:]PORT  address to listen on (default 127.0.0.1:3389)
+                        with systemd socket activation the passed socket is used instead
+  --idle SECONDS        exit after this long without clients (default 0: never;
+                        10 when socket-activated)
+
+login:
+  --user NAME           account clients log in with
+  --password-file FILE  file holding the password (first line)
+                        VMRDPD_PASSWORD in the environment works too
+  --nla-only            refuse clients without Network Level Authentication
+  --no-auth             let anyone in; use only behind another authenticated transport
+  --cert FILE --key FILE  TLS certificate and key in PEM; made on first use when missing
+
+picture:
+  --encoder NAME        auto, nvenc, vaapi, x264 or none (default auto)
+  --device NAME         GPU number for nvenc, render node for vaapi
+  --qp N                H.264 quality, 0 best to 51 (default 21)
+  --fps N               highest frame rate (default 60)
+  --video-only          send every change as H.264, for slow links; text stays slightly soft
+
+features:
+  --no-audio --no-clipboard --no-resize --view-only
+  --name NAME           name shown to clients
+  -v, --verbose         log connections and choices to standard error
+"""
+
+struct Options {
+    c: Config
+    target: Option<Target> = .None
+    console: u32 = 0
+    qmp: str = ""
+    agent: str = ""
+    idle: i64 = -1
+    password_file: str = ""
+}
+struct Usage { why: str }
+
+fn number(s: str, name: str) -> u64 fails { Usage } {
+    std.num.parse_u64(s) ?? { fail Usage { why: "$name needs a number, not \"$s\"" } }
+}
+fn parse_args(a: [str]) -> Options fails { Usage } {
+    let o = Options { c: Config { listen: "127.0.0.1:3389" } }
+    let i: u64 = 0
+    while i < a.len() {
+        let k = a[i].clone()
+        i += 1
+        let flag = true
+        match k {
+            "--nla-only" => o.c.nla_only = true
+            "--no-auth" => o.c.open = true
+            "--no-audio" => o.c.audio = false
+            "--no-clipboard" => o.c.clipboard = false
+            "--no-resize" => o.c.resize = false
+            "--video-only" => o.c.video_only = true
+            "--view-only" => o.c.view_only = true
+            "-v" | "--verbose" => o.c.verbose = true
+            _ => flag = false
+        }
+        if flag { continue }
+        if i >= a.len() { fail Usage { why: "unknown option or missing value: $k" } }
+        let x = a[i].clone()
+        i += 1
+        match k {
+            "--qmp" => o.qmp = x
+            "--agent" => o.agent = x
+            "--bus" => o.target = .Some(.BusAddr { address: x })
+            "--console" => o.console = number(x, k)?.to_u32()
+            "--listen" => o.c.listen = x
+            "--idle" => o.idle = number(x, k)?.to_i64()
+            "--user" => o.c.user = x
+            "--password-file" => o.password_file = x
+            "--cert" => o.c.cert = x
+            "--key" => o.c.key = x
+            "--encoder" => o.c.encoder = x
+            "--device" => o.c.device = x
+            "--qp" => o.c.qp = std.num.min(number(x, k)?, 51)
+            "--fps" => o.c.fps = std.num.clamp(number(x, k)?, 1, 240)
+            "--name" => o.c.name = x
+            _ => { fail Usage { why: "unknown option: $k" } }
+        }
+    }
+    let known = match o.c.encoder { "auto" | "nvenc" | "vaapi" | "x264" | "none" => true, _ => false }
+    if !known { fail Usage { why: "unknown encoder: ${o.c.encoder}" } }
+    if o.target is .None && !o.qmp.is_empty() { o.target = .Some(.Qmp { path: o.qmp.clone() }) }
+    if o.target is .None { fail Usage { why: "give --qmp or --bus" } }
+    o
+}
+
+/// Splits `[host:]port`; IPv6 hosts are written in brackets.
+fn split_listen(s: str) -> (str, str) {
+    let at = s.len()
+    for i in 0..s.len() { if s.byte(i) == ':' { at = i } }
+    if at == s.len() { return ("127.0.0.1", s.clone()) }
+    let boxed = at >= 2 && s.byte(0) == '[' && s.byte(at - 1) == ']'
+    let host = if boxed { s[1..at - 1].clone() } else { s[..at].clone() }
+    (host, s[at + 1..].clone())
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 || args.contains("--help") || args.contains("-h") {
+        let _ = try std.sys.Stdio.write_out(USAGE)
+        return if args.len() == 0 { 2 } else { 0 }
+    }
+    provide { native.Sys } {
+        try {
+            let o = parse_args(args)?
+            run(mut o)?
+            0
+        } catch {
+            Usage { why } => { std.sys.Stdio.eprintln("vmrdpd: $why (try --help)"); 2 }
+            Fatal { why } => { std.sys.Stdio.eprintln("vmrdpd: $why"); 1 }
+        }
+    }
+}
+struct Fatal { why: str }
+
+fn load_secrets(mut o: Options) needs { native.Sys, std.sys.Env, std.sys.Fs } fails { Fatal } {
+    if !o.password_file.is_empty() {
+        let t = std.sys.Fs.read_text(o.password_file) ?? { fail Fatal { why: "cannot read ${o.password_file}" } }
+        let end = t.find("\n") ?? t.len()
+        o.c.password = (if end > 0 && t.byte(end - 1) == '\r' { t[..end - 1] } else { t[..end] }).clone()
+    } else { o.c.password = std.sys.Env.var("VMRDPD_PASSWORD") ?? "" }
+    if !o.c.open && (o.c.user.is_empty() || o.c.password.is_empty()) {
+        fail Fatal { why: "set --user and --password-file, or pass --no-auth to serve without a login" }
+    }
+    if o.c.cert.is_empty() != o.c.key.is_empty() { fail Fatal { why: "--cert and --key go together" } }
+    if o.c.cert.is_empty() {
+        let dir = std.sys.Env.var("STATE_DIRECTORY") ?? ""
+        if dir.is_empty() {
+            let base = std.sys.Env.var("XDG_STATE_HOME") ?? "${std.sys.Env.var("HOME") ?? "/var/lib"}/.local/state"
+            dir = "$base/vmrdpd"
+        }
+        let made = try std.sys.Fs.make_dir_all(dir)
+        if made is .Err(_) { fail Fatal { why: "cannot create $dir" } }
+        o.c.cert = "$dir/cert.pem"
+        o.c.key = "$dir/key.pem"
+    }
+    if !(std.sys.Fs.exists(o.c.cert) ?? false) {
+        let r = native.Sys.make_cert(native.cstr(o.c.cert), native.cstr(o.c.key), native.cstr("vmrdpd"))
+        if r < 0 { fail Fatal { why: "cannot write a certificate to ${o.c.cert}: errno ${0 - r}" } }
+    }
+}
+
+fn run(mut o: Options) needs { native.Sys, std.sys.Env, std.sys.Fs } fails { Fatal } {
+    native.Sys.init()
+    load_secrets(mut o)?
+    let ctx = native.Sys.tls_server_ctx(native.cstr(o.c.cert), native.cstr(o.c.key))
+    if ctx == 0 { fail Fatal { why: "cannot load ${o.c.cert} and ${o.c.key}" } }
+    // systemd passes listening sockets from descriptor 3 up.
+    let passed = std.sys.Env.var("LISTEN_PID") == .Some("${native.Sys.getpid()}") && (std.sys.Env.var("LISTEN_FDS") ?? "0") != "0"
+    let lis: i32 = 3
+    if passed { native.Sys.nonblock(lis) } else {
+        let (host, port) = split_listen(o.c.listen)
+        lis = native.Sys.tcp_listen(native.cstr(host), native.cstr(port))
+        if lis < 0 { fail Fatal { why: "cannot listen on ${o.c.listen}: errno ${0 - lis}" } }
+    }
+    if o.idle < 0 { o.idle = if passed { 10 } else { 0 } }
+    dbg_line(o.c, "listening${if passed { " on the socket systemd passed" } else { " on ${o.c.listen}" }}")
+    let target = std.mem.replace(mut o.target, .None)
+    if move target is .Some(t) { serve(o, t, ctx, lis) }
+    native.Sys.tls_ctx_free(ctx)
+}
+
+const LOGIN_LIMIT_US: i64 = 30_000_000
+const MAX_PENDING: u64 = 8
+
+fn serve(o: Options, target: Target, ctx: u64, lis: i32) needs { native.Sys } {
+    let c = o.c
+    let vm: Option<Vm> = .None
+    let all: Vec<Session> = []
+    let idle_from = native.Sys.now_us()
+    let hold_until: i64 = 0
+    let wake: i64 = -1
+    while native.Sys.stopped() == 0 {
+        let now = native.Sys.now_us()
+        if all.len() == 0 && o.idle > 0 && now - idle_from > o.idle * 1_000_000 {
+            dbg_line(c, "idle; exiting")
+            break
+        }
+        let fds: Vec<i32> = [if all.len() < MAX_PENDING && now >= hold_until { lis } else { -1 }]
+        let ev: Vec<u8> = [1]
+        let vf: [i32; 4] = if vm is .Some(v) { v.fds() } else { [-1; 4] }
+        for f in vf {
+            fds.push(f)
+            ev.push(1)
+        }
+        if vm is .Some(v) { if v.wants_write() { ev[1] = 3 } }
+        for s in all {
+            fds.push(s.fd)
+            ev.push(if s.wants_write() { 3 } else { 1 })
+        }
+        // With nobody connected and no exit timer there is nothing to wake up for.
+        let wait: i64 = if all.len() == 0 && o.idle == 0 && now >= hold_until { -1 } else if wake >= 0 { std.num.min((wake + 999) / 1000, 1000) } else { 1000 }
+        if vm is .Some(v) { wait = std.num.min(wait, std.num.max((v.due() - now) / 1000 + 1, 1)) }
+        if native.Sys.poll(fds, mut ev.view_of_mut(), wait.to_i32()) < 0 { break }
+        now = native.Sys.now_us()
+
+        // The guest first, so a client's repaint sees the newest picture.
+        let lost = false
+        if vm is .Some(_) {
+            let slot = std.mem.replace(mut vm, .None)
+            if move slot is .Some(v) {
+                let r = try { v.pump([ev[1] & 5 != 0, ev[2] & 5 != 0, ev[3] & 5 != 0, ev[4] & 5 != 0])? } catch {
+                    BusGone { why } => { dbg_line(c, "QEMU connection ended: $why"); lost = true }
+                    rdp.Bad { what } => { dbg_line(c, "QEMU sent something unexpected: $what"); lost = true }
+                }
+                r
+                if lost { v.close() } else { vm = .Some(move v) }
+            }
+        }
+        if lost {
+            for s in mut all { s.kick(0x0c) }
+            close_all(mut all)
+            idle_from = now
+            continue
+        }
+
+        let k: u64 = 0
+        while k < all.len() {
+            // Sessions past the polled set were accepted this turn.
+            let ready = k + 5 < ev.len() && ev[k + 5] != 0
+            let ask: Ask = .Nothing
+            let why = ""
+            if ready {
+                try { ask = all[k].pump(ctx, c)? } catch { Gone { why: w } => { ask = .Closed; why = w } }
+            }
+            if !all[k].active && now - all[k].born > LOGIN_LIMIT_US && !(ask is .Login) {
+                ask = .Closed
+                why = "login took too long"
+            }
+            if ask is .Login {
+                if !all[k].password_ok(c) {
+                    all[k].refuse(0x0a)
+                    ask = .Denied
+                } else {
+                    // The newest login wins, as on a Windows desktop.
+                    let j: u64 = 0
+                    while j < all.len() {
+                        if j != k && all[j].admitted {
+                            all[j].kick(5)
+                            all[j].stage = .Dead
+                        }
+                        j += 1
+                    }
+                    if vm is .None {
+                        let r = try open_vm(target, o)
+                        match move r {
+                            .Ok(v) => vm = .Some(move v)
+                            .Err(e) => {
+                                native.Sys.log(std.bytes.of_str("vmrdpd: ${e.why}\n"))
+                                all[k].refuse(1)
+                                ask = .Closed
+                                why = "the virtual machine is not reachable"
+                            }
+                        }
+                    }
+                    if vm is .Some(_) {
+                        let slot = std.mem.replace(mut vm, .None)
+                        if move slot is .Some(v) {
+                            v.release_all()
+                            all[k].admit(c, mut v)
+                            vm = .Some(move v)
+                        }
+                        dbg_line(c, "${all[k].peer} logged in as \"${all[k].rdp.peer.user}\" from ${all[k].rdp.peer.name}")
+                    }
+                }
+            }
+            if ask is .Denied {
+                // Slows password guessing without tying up the process.
+                hold_until = now + 1_000_000
+                why = "login refused"
+                ask = .Closed
+            }
+            if ask is .Closed {
+                if why.is_empty() { why = "client logged off" }
+                let _ = try all[k].flush()
+                dbg_line(c, "${all[k].peer} closed: $why; ${all[k].stats_frames} frames, ${all[k].stats_video} H.264, ${all[k].stats_bytes / 1024} KiB")
+                all[k].stage = .Dead
+            }
+            k += 1
+        }
+
+        if ev[0] & 1 != 0 {
+            let peer: Vec<u8> = Vec.zeroed_u8(64)
+            let fd = native.Sys.accept(lis, mut peer.view_of_mut())
+            if fd >= 0 {
+                let p: [u8] = peer
+                all.push(Session.new(fd, std.text.from_utf8_lossy(p[..p.find_byte(0, p.len(), 0)]), now, c))
+            }
+        }
+
+        // Paint and hand over whatever the guest and clients queued.
+        wake = -1
+        if vm is .Some(_) {
+            let slot = std.mem.replace(mut vm, .None)
+            if move slot is .Some(v) {
+                for s in mut all {
+                    if s.stage is .Dead || !s.admitted { continue }
+                    try {
+                        s.apply(c, mut v, now)?
+                        s.on_vm(mut v, now)
+                        let w = s.paint(c, mut v, native.Sys.now_us())?
+                        if w >= 0 && (wake < 0 || w < wake) { wake = w }
+                    } catch { Gone { why } => { dbg_line(c, "${s.peer} closed: $why"); s.stage = .Dead } }
+                }
+                let _ = try v.main.flush()
+                vm = .Some(move v)
+            }
+        }
+        let j: u64 = 0
+        while j < all.len() {
+            if all[j].stage is .Dead {
+                let gone = all.remove(j) ?? { break }
+                gone.close()
+                continue
+            }
+            j += 1
+        }
+        if all.len() == 0 {
+            if vm is .Some(_) {
+                // No clients: let go of QEMU entirely, so an idle VM costs nothing.
+                let slot = std.mem.replace(mut vm, .None)
+                if move slot is .Some(v) { v.close() }
+                idle_from = now
+            }
+        } else { idle_from = now }
+    }
+    for s in mut all { s.kick(0x0c) }
+    close_all(mut all)
+    if move vm is .Some(v) { v.close() }
+}
+fn close_all(mut all: Vec<Session>) needs { native.Sys } {
+    for s in mut all { s.close() }
+    all.clear()
+}
+
+/// Connects to QEMU and waits briefly for the first picture, whose size the session needs.
+fn open_vm(t: Target, o: Options) -> Vm needs { native.Sys } fails { Fatal } {
+    try {
+        let v = Vm.open(t, o.console, if o.c.clipboard && !o.c.view_only { o.qmp } else { "" }, if o.c.clipboard { o.agent } else { "" })?
+        let until = native.Sys.now_us() + 3_000_000
+        while !v.live && native.Sys.now_us() < until {
+            let ev: [u8; 4] = [1; 4]
+            let _ = native.Sys.poll(v.fds(), mut ev, 50)
+            v.pump([ev[0] != 0, ev[1] != 0, ev[2] != 0, ev[3] != 0])?
+        }
+        v
+    } catch {
+        QmpError { why } => { fail Fatal { why } }
+        BusGone { why } => { fail Fatal { why: "D-Bus: $why" } }
+        native.NativeError { code } => { fail Fatal { why: "errno $code" } }
+        rdp.Bad { what } => { fail Fatal { why: "D-Bus: $what" } }
+    }
+}
+
+test "listen addresses" {
+    assert split_listen("3390") == ("127.0.0.1", "3390")
+    assert split_listen("0.0.0.0:1") == ("0.0.0.0", "1")
+    assert split_listen("[::]:3389") == ("::", "3389")
+}

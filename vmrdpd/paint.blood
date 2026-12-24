@@ -1,0 +1,282 @@
+/// Turning damage into RDP graphics.
+///
+/// Small changes go out losslessly at once. Large ones go through H.264, and whatever H.264
+/// touched is sent again losslessly as soon as the screen goes quiet, so text always ends sharp.
+namespace vmrdpd
+
+/// Lossless bytes allowed per second before motion is handed to H.264, and the largest burst.
+const LOSSLESS_RATE: i64 = 4_000_000
+const LOSSLESS_BURST: i64 = 400_000
+/// Above this many tiles a lossless attempt is not worth its CPU time when H.264 is there.
+const LOSSLESS_TILES: u64 = 160
+
+/// Sends whatever is due. Answers when to call again (microseconds from `now`), or -1 to wait
+/// for the guest or the client.
+pub fn Session.paint(mut s: Session, c: Config, mut v: Vm, now: i64) -> i64 needs { native.Sys } fails { Gone } {
+    if !s.active || !s.visible { return -1 }
+    if s.rdp.peer.gfx() && !s.gfx.ready && now < s.gfx_deadline { return s.gfx_deadline - now }
+    if v.resized {
+        v.resized = false
+        s.resize(c, mut v)
+        if !s.active { return -1 }
+    }
+    if v.cursor_changed {
+        v.cursor_changed = false
+        s.send_cursor(v)
+    }
+    if now < s.next_paint {
+        s.flush()?
+        return s.next_paint - now
+    }
+    // Let the socket drain first: queueing more would only add delay.
+    if s.backlog() > 1 << 20 {
+        s.flush()?
+        if s.backlog() > 1 << 20 { return 4000 }
+    }
+    let dirty: Vec<u64> = []
+    for i in 0..v.frame.dirty.len() { if v.frame.dirty[i] { dirty.push(i) } }
+    let sent = false
+    if s.gfx.ready && s.gfx_id != 0 { sent = s.paint_gfx(c, mut v, dirty, now) }
+    else if dirty.len() > 0 {
+        s.paint_classic(mut v, dirty)
+        sent = true
+    }
+    if sent {
+        s.stats_frames += 1
+        s.next_paint = now + 1_000_000 / c.fps.to_i64()
+    }
+    s.flush()?
+    if sent { return 1_000_000 / c.fps.to_i64() }
+    if s.has_lossy() { 50_000 } else { -1 }
+}
+priv fn Session.has_lossy(s: Session) -> bool {
+    for l in s.lossy { if l { return true } }
+    false
+}
+
+priv fn Session.resize(mut s: Session, c: Config, mut v: Vm) needs { native.Sys } {
+    dbg_line(c, "guest resolution is now ${v.frame.w}x${v.frame.h}")
+    v.frame.damage_all()
+    if s.gfx.ready && s.gfx_id != 0 {
+        s.open_encoder(c, v.frame.pw, v.frame.ph)
+        let o = std.bytes.Bytes.new()
+        s.gfx.reset(mut o, v.frame.w, v.frame.h)
+        s.send_gfx(o)
+        s.rdp.width = v.frame.w.to_u16()
+        s.rdp.height = v.frame.h.to_u16()
+        s.fresh = true
+        return
+    }
+    // Without the graphics pipeline a new size means reactivating the session.
+    s.active = false
+    s.rdp.resize(mut s.tx, v.frame.w.to_u16(), v.frame.h.to_u16())
+    s.active = s.rdp.phase is .Active
+    s.resume = true
+}
+
+priv fn Session.send_gfx(mut s: Session, o: [u8]) {
+    s.seg.clear()
+    rdp.push_segmented(mut s.seg, o)
+    if s.dvc is .Some(d) { d.send(mut s.tx, s.gfx_id, s.seg) }
+}
+
+priv fn Session.send_cursor(mut s: Session, v: Vm) {
+    if !v.cursor_on && v.cursor is .Some(_) {
+        rdp.push_pointer_hidden(mut s.tx)
+        return
+    }
+    let limit: u64 = if s.rdp.caps.large_pointer & 2 != 0 { 384 } else if s.rdp.caps.large_pointer & 1 != 0 { 96 } else { 32 }
+    if v.cursor is .Some(q) {
+        if q.w <= limit && q.h <= limit {
+            rdp.push_pointer(mut s.tx, q.w, q.h, q.hx, q.hy, q.px)
+            return
+        }
+    }
+    // The guest draws its own pointer. A small dot marks the client's without hiding it.
+    let dot = std.bytes.Bytes.zeroed(32 * 32 * 4)
+    for y in 0..5u64 {
+        for x in 0..5u64 {
+            let edge = x == 0 || y == 0 || x == 4 || y == 4
+            if (x == 0 || x == 4) && (y == 0 || y == 4) { continue }
+            dot.put_u32_le((y * 32 + x) * 4, if edge { 0xffffffff } else { 0xff000000 })
+        }
+    }
+    rdp.push_pointer(mut s.tx, 32, 32, 2, 2, dot)
+}
+
+// ---------------------------------------------------------------- graphics pipeline
+
+priv fn Session.paint_gfx(mut s: Session, c: Config, mut v: Vm, dirty: [u64], now: i64) -> bool needs { native.Sys } {
+    let tiles = v.frame.dirty.len()
+    if s.lossy.len() != tiles {
+        s.lossy = Vec.filled(tiles, false)
+        s.stale = Vec.filled(tiles, true)
+    }
+    // Two frames in flight, plus as many as fit in the link's round trip.
+    let window: u64 = 2 + (std.num.min(s.rtt * c.fps.to_i64() / 1_000_000, 14)).to_u64()
+    if s.gfx.in_flight >= window && !s.gfx.no_ack { return false }
+    s.tokens = std.num.min(s.tokens + (now - s.token_at) * LOSSLESS_RATE / 1_000_000, LOSSLESS_BURST)
+    s.token_at = now
+
+    s.msg.clear()
+    let slot = s.gfx.next_frame % 64
+    s.gfx.begin_frame(mut s.msg, (now / 1000).to_u32())
+    if dirty.len() == 0 {
+        if c.video_only { return false }
+        if now - s.changed_at < 150_000 || s.gfx.in_flight > 0 || !s.has_lossy() { return false }
+        s.refine(v)
+    } else {
+        s.changed_at = now
+        for i in dirty { s.stale[i] = true }
+        let avc = s.gfx.avc && s.enc != 0
+        let mark = s.msg.len()
+        let done = false
+        if !avc || (dirty.len() <= LOSSLESS_TILES && !c.video_only) {
+            done = s.lossless(v, dirty, if avc { std.num.max(s.tokens, 0).to_u64() } else { std.u64.MAX })
+            if done { s.tokens -= (s.msg.len() - mark).to_i64() }
+        }
+        if !done {
+            s.msg.truncate(mark)
+            if !s.video(c, v, dirty) {
+                s.msg.truncate(mark)
+                let _ = s.lossless(v, dirty, std.u64.MAX)
+            }
+        }
+        for i in dirty { v.frame.dirty[i] = false }
+    }
+    s.gfx.end_frame(mut s.msg)
+    s.sent_at[slot.to_u64()] = now
+    let out = std.mem.replace(mut s.msg, std.bytes.Bytes.new())
+    s.send_gfx(out)
+    s.msg = move out
+    true
+}
+
+/// Sends tiles losslessly. False when it would exceed `budget` bytes; the caller then rewinds.
+priv fn Session.lossless(mut s: Session, v: Vm, tiles: [u64], budget: u64) -> bool {
+    let from = s.msg.len()
+    let fills: Vec<rdp.Rect> = []
+    let color: u32 = 0
+    for i in tiles {
+        let r = v.frame.tile(i)
+        if v.frame.solid(r) is .Some(px) {
+            if fills.len() > 0 && px != color {
+                s.gfx.fill(mut s.msg, color, fills)
+                fills.clear()
+            }
+            color = px
+            let joined = false
+            if fills.len() > 0 {
+                let k = fills.len() - 1
+                if fills[k].y0 == r.y0 && fills[k].x1 == r.x0 {
+                    fills[k].x1 = r.x1
+                    joined = true
+                }
+            }
+            if !joined { fills.push(r) }
+            continue
+        }
+        let at = s.gfx.begin_wire(mut s.msg, rdp.C_PLANAR, r)
+        v.frame.push_planar(r, false, mut s.msg)
+        s.gfx.end_wire(mut s.msg, at)
+        if s.msg.len() - from > budget { return false }
+    }
+    if fills.len() > 0 { s.gfx.fill(mut s.msg, color, fills) }
+    for i in tiles { s.lossy[i] = false }
+    true
+}
+
+/// Resends some tiles H.264 blurred, a bounded amount per frame so new activity is never delayed.
+priv fn Session.refine(mut s: Session, v: Vm) {
+    let from = s.msg.len()
+    for i in 0..s.lossy.len() {
+        if !s.lossy[i] { continue }
+        let _ = s.lossless(v, [i], std.u64.MAX)
+        if s.msg.len() - from > 200_000 { break }
+    }
+}
+
+/// Encodes the whole picture with H.264, marking only the dirty regions as changed.
+priv fn Session.video(mut s: Session, c: Config, v: Vm, dirty: [u64]) -> bool needs { native.Sys } {
+    let f = v.frame
+    for i in 0..s.stale.len() {
+        if !s.stale[i] { continue }
+        let r = f.tile(i)
+        // The padding past the last row and column belongs to the edge tiles.
+        let q = rdp.Rect { x0: r.x0, y0: r.y0, x1: (r.x1 + 15) / 16 * 16, y1: (r.y1 + 15) / 16 * 16 }
+        f.to_nv12(q, mut s.nv12.view_of_mut())
+        s.stale[i] = false
+    }
+    let n = native.Sys.enc_frame(s.enc, s.nv12, if s.fresh { 1 } else { 0 }, mut s.unit.view_of_mut())
+    if n <= 0 {
+        dbg_line(c, "H.264 encoding failed (${n}); using lossless graphics")
+        s.drop_encoder()
+        s.enc_failed = true
+        return false
+    }
+    s.fresh = false
+    s.stats_video += 1
+    let rects = f.dirty_rects()
+    s.gfx.avc420(mut s.msg, f.w, f.h, rects, c.qp.to_u8(), s.unit.view_of()[..n.to_u64()])
+    for i in dirty { s.lossy[i] = true }
+    true
+}
+
+// ---------------------------------------------------------------- classic bitmaps
+
+/// Bitmap updates for clients without the graphics pipeline.
+priv fn Session.paint_classic(mut s: Session, mut v: Vm, dirty: [u64]) {
+    let bpp = s.rdp.bpp.to_u64()
+    let bare = s.rdp.caps.general & 0x0400 != 0
+    let stride = v.frame.stride()
+    let b = std.bytes.Bytes.new()
+    let pic = std.bytes.Bytes.new()
+    for i in dirty {
+        let r = v.frame.tile(i)
+        v.frame.dirty[i] = false
+        // Bitmap widths are multiples of four; the frame's padding supplies the extra pixels.
+        let w = (r.x1 - r.x0 + 3) / 4 * 4
+        let h = r.y1 - r.y0
+        let q = rdp.Rect { x0: r.x0, y0: r.y0, x1: r.x0 + w, y1: r.y1 }
+        pic.clear()
+        if bpp == 32 { v.frame.push_planar(q, true, mut pic) }
+        else {
+            let y = q.y1
+            while y > q.y0 {
+                y -= 1
+                for x in q.x0..q.x1 {
+                    let at = y * stride + x * 4
+                    let (bl, gr, re) = (v.frame.px[at], v.frame.px[at + 1], v.frame.px[at + 2])
+                    if bpp == 24 {
+                        pic.push_byte(bl)
+                        pic.push_byte(gr)
+                        pic.push_byte(re)
+                    } else if bpp == 16 {
+                        pic.push_u16_le(((re.to_u16() >> 3) << 11) | ((gr.to_u16() >> 2) << 5) | (bl.to_u16() >> 3))
+                    } else {
+                        pic.push_u16_le(((re.to_u16() >> 3) << 10) | ((gr.to_u16() >> 3) << 5) | (bl.to_u16() >> 3))
+                    }
+                }
+            }
+        }
+        b.clear()
+        b.push_u16_le(1)
+        b.push_u16_le(1)
+        for x in [r.x0, r.y0, r.x1 - 1, r.y1 - 1, w, h, bpp] { b.push_u16_le(x.to_u16()) }
+        if bpp == 32 {
+            b.push_u16_le(if bare { 0x0401 } else { 1 })
+            b.push_u16_le((pic.len() + if bare { 0 } else { 8 }).to_u16())
+            if !bare {
+                b.push_u16_le(0)
+                b.push_u16_le(pic.len().to_u16())
+                b.push_u16_le((w * 4).to_u16())
+                b.push_u16_le((w * h * 4).to_u16())
+            }
+        } else {
+            b.push_u16_le(0)
+            b.push_u16_le(pic.len().to_u16())
+        }
+        b.push_bytes(pic)
+        rdp.push_fast(mut s.tx, rdp.F_BITMAP, b)
+    }
+}

@@ -1,0 +1,2 @@
+/// `rdp`: the Remote Desktop Protocol, client and server, without I/O.
+Package { name: "rdp", src: ".", caps: [] }

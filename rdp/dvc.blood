@@ -1,0 +1,170 @@
+/// Dynamic virtual channels (MS-RDPEDYC) for either end, carried on the static "drdynvc" channel.
+namespace rdp
+
+pub struct DynChannel {
+    pub id: u32
+    pub name: str
+    pub open: bool
+    priv want: u64
+    priv buf: std.bytes.Bytes
+}
+
+pub enum DynEvent {
+    /// The peer accepted (or, for a client, the server created) channel `id`.
+    Opened { id: u32 }
+    Refused { id: u32 }
+    Data { id: u32, data: std.bytes.Bytes }
+    Closed { id: u32 }
+}
+
+pub struct Dvc {
+    pub ready: bool
+    pub version: u16
+    pub channels: Vec<DynChannel>
+    priv side: Side
+    priv chan: u16
+    priv next: u32
+}
+/// `chan` is the MCS id of "drdynvc".
+pub fn Dvc.new(side: Side, chan: u16) -> Dvc {
+    Dvc { ready: false, version: 0, channels: [], side, chan, next: 1 }
+}
+pub fn Dvc.find(d: Dvc, name: str) -> Option<u32> {
+    for c in d.channels { if c.open && c.name == name { return .Some(c.id) } }
+    .None
+}
+priv fn Dvc.index(d: Dvc, id: u32) -> Option<u64> {
+    for i in 0..d.channels.len() { if d.channels[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Server: announces support. Channels may be opened once `ready` is set.
+pub fn Dvc.hello(d: Dvc, mut o: std.bytes.Bytes) {
+    d.side.channel(mut o, d.chan, b"\x50\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+}
+/// Server: asks the client to open `name`.
+pub fn Dvc.open(mut d: Dvc, mut o: std.bytes.Bytes, name: str) -> u32 {
+    let id = d.next
+    d.next += 1
+    d.channels.push(DynChannel { id, name: name.clone(), open: false, want: 0, buf: std.bytes.Bytes.new() })
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x10)
+    b.push_byte(id.to_u8())
+    b.push_str(name)
+    b.push_byte(0)
+    d.side.channel(mut o, d.chan, b)
+    id
+}
+
+/// Sends `data`, split into messages of at most 1600 bytes. Payload bytes are copied once.
+pub fn Dvc.send(d: Dvc, mut o: std.bytes.Bytes, id: u32, data: [u8]) {
+    let wide = id > 255
+    let head: u64 = if wide { 3 } else { 2 }
+    let at: u64 = 0
+    let total = data.len()
+    o.reserve(total + (total / 1590 + 1) * 32)
+    while true {
+        let first = at == 0 && total + head > 1600
+        let n = std.num.min(total - at, 1600 - head - if first { 4 } else { 0 })
+        let m = begin_mcs(mut o, d.side.server, d.side.user, d.chan)
+        o.push_u32_le((n + head + if first { 4 } else { 0 }).to_u32())
+        o.push_u32_le(3)
+        o.push_byte((if first { 0x28u8 } else { 0x30u8 }) | if wide { 1 } else { 0 })
+        if wide { o.push_u16_le(id.to_u16()) } else { o.push_byte(id.to_u8()) }
+        if first { o.push_u32_le(total.to_u32()) }
+        o.push_bytes(data[at..at + n])
+        end_mcs(mut o, m)
+        at += n
+        if at >= total { break }
+    }
+}
+
+fn dvc_uint(mut r: In, size: u8) -> u32 fails { Bad } {
+    match size & 3 {
+        0 => r.u8()?.to_u32()
+        1 => r.u16()?.to_u32()
+        _ => r.u32()?
+    }
+}
+
+/// Handles one message from the static channel. As a client, `accept` lists the channel names
+/// to open; a server passes an empty list.
+pub fn Dvc.feed(mut d: Dvc, msg: [u8], accept: [str], mut o: std.bytes.Bytes, mut ev: Vec<DynEvent>) fails { Bad } {
+    let r = In.new(msg)
+    let h = r.u8()?
+    match h >> 4 {
+        5 => {
+            r.skip(1)?
+            d.version = r.u16()?
+            d.ready = true
+            if !d.side.server {
+                d.version = std.num.min(d.version, 2)
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(b"\x50\x00")
+                b.push_u16_le(d.version)
+                d.side.channel(mut o, d.chan, b)
+            }
+        }
+        1 => {
+            let id = dvc_uint(mut r, h)?
+            if d.side.server {
+                let status = r.u32()?
+                if d.index(id) is .Some(i) {
+                    d.channels[i].open = status & 0x80000000 == 0
+                    if d.channels[i].open { ev.push(.Opened { id }) } else { ev.push(.Refused { id }) }
+                }
+                return
+            }
+            let raw = r.rest()
+            let name = std.text.from_utf8_lossy(raw[..raw.find_byte(0, raw.len(), 0)])
+            let ok = false
+            for a in accept { if a == name { ok = true } }
+            let b = std.bytes.Bytes.new()
+            b.push_byte(h & 0x13)
+            match h & 3 {
+                0 => b.push_byte(id.to_u8())
+                1 => b.push_u16_le(id.to_u16())
+                _ => b.push_u32_le(id)
+            }
+            b.push_u32_le(if ok { 0 } else { 0xc0000001 })
+            d.side.channel(mut o, d.chan, b)
+            if ok {
+                d.channels.push(DynChannel { id, name, open: true, want: 0, buf: std.bytes.Bytes.new() })
+                ev.push(.Opened { id })
+            }
+        }
+        2 | 3 => {
+            let id = dvc_uint(mut r, h)?
+            let .Some(i) = d.index(id) else { return }
+            let whole = r
+            if h >> 4 == 2 {
+                let n = dvc_uint(mut r, h >> 2)?.to_u64()
+                if n > 64 << 20 { fail Bad { what: "dynamic channel length" } }
+                d.channels[i].buf.clear()
+                d.channels[i].want = n
+                whole = r
+            }
+            let part = whole.d[whole.at..]
+            let want = d.channels[i].want
+            if want == 0 {
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(part)
+                ev.push(.Data { id, data: move b })
+                return
+            }
+            d.channels[i].buf.push_bytes(part)
+            if d.channels[i].buf.len() >= want {
+                d.channels[i].want = 0
+                ev.push(.Data { id, data: std.mem.replace(mut d.channels[i].buf, std.bytes.Bytes.new()) })
+            }
+        }
+        4 => {
+            let id = dvc_uint(mut r, h)?
+            if d.index(id) is .Some(i) {
+                d.channels[i].open = false
+                ev.push(.Closed { id })
+            }
+        }
+        _ => {}
+    }
+}
